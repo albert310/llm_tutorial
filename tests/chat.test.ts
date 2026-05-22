@@ -43,4 +43,29 @@ describe("chat request handling", () => {
       { role: "user", content: "explain derivatives" }
     ]);
   });
+
+  it("preserves OpenAI image content parts for user messages", () => {
+    vi.stubEnv("OPENAI_API_KEY", "test-key");
+    vi.stubEnv("OPENAI_MODEL", "vision-model");
+
+    const request = chatRequestSchema.parse({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "What is in the image?" },
+            {
+              type: "image_url",
+              image_url: {
+                url: "data:image/png;base64,abc123",
+                detail: "low"
+              }
+            }
+          ]
+        }
+      ]
+    });
+
+    expect(buildChatParams(request).messages).toEqual(request.messages);
+  });
 });

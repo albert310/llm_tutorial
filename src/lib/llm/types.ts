@@ -17,10 +17,44 @@ export type ModelMode = z.infer<typeof modelModeSchema>;
 
 export const chatRoleSchema = z.enum(["system", "user", "assistant"]);
 
-export const chatMessageSchema = z.object({
-  role: chatRoleSchema,
+export const chatTextContentPartSchema = z.object({
+  type: z.literal("text"),
+  text: z.string().min(1)
+});
+
+export const chatImageContentPartSchema = z.object({
+  type: z.literal("image_url"),
+  image_url: z.object({
+    url: z.string().min(1),
+    detail: z.enum(["auto", "low", "high"]).optional()
+  })
+});
+
+export const chatUserContentPartSchema = z.discriminatedUnion("type", [
+  chatTextContentPartSchema,
+  chatImageContentPartSchema
+]);
+
+const userChatMessageSchema = z.object({
+  role: z.literal("user"),
+  content: z.union([z.string().min(1), z.array(chatUserContentPartSchema).min(1)])
+});
+
+const assistantChatMessageSchema = z.object({
+  role: z.literal("assistant"),
   content: z.string().min(1)
 });
+
+const systemChatMessageSchema = z.object({
+  role: z.literal("system"),
+  content: z.string().min(1)
+});
+
+export const chatMessageSchema = z.discriminatedUnion("role", [
+  userChatMessageSchema,
+  assistantChatMessageSchema,
+  systemChatMessageSchema
+]);
 
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
 

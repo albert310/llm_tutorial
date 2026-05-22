@@ -33,6 +33,7 @@ body {
 }
 
 button,
+input,
 textarea {
   font: inherit;
 }
@@ -201,6 +202,30 @@ button {
   white-space: pre-wrap;
 }
 
+.user-content {
+  display: grid;
+  gap: 8px;
+}
+
+.user-text {
+  min-width: 0;
+}
+
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.message-images img {
+  width: clamp(88px, 18vw, 124px);
+  aspect-ratio: 1;
+  object-fit: cover;
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 8px;
+  background: #fffaf0;
+}
+
 .message.user .bubble code {
   background: rgb(255 255 255 / 16%);
 }
@@ -256,9 +281,60 @@ button {
   max-width: 760px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: 1fr auto;
+  gap: 10px;
+}
+
+.composer-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
   gap: 10px;
   align-items: end;
+}
+
+.composer-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.composer-image {
+  position: relative;
+  width: 76px;
+  aspect-ratio: 1;
+}
+
+.composer-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  object-fit: cover;
+  background: #fffaf0;
+}
+
+.composer-image button {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: var(--ink);
+  border: 2px solid var(--panel);
+  cursor: pointer;
+}
+
+.composer-image button:disabled {
+  cursor: not-allowed;
+  opacity: 0.56;
+}
+
+.image-input {
+  display: none;
 }
 
 .composer-field {
@@ -286,6 +362,7 @@ button {
   background: var(--panel);
 }
 
+.image-button,
 .send-button {
   width: 44px;
   height: 44px;
@@ -301,11 +378,24 @@ button {
     opacity 160ms ease;
 }
 
+.image-button {
+  color: var(--accent);
+  border: 1px solid var(--line);
+  background: #fffaf0;
+}
+
+.image-button:hover:not(:disabled) {
+  transform: translateY(-1px);
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
 .send-button:hover:not(:disabled) {
   transform: translateY(-1px);
   background: var(--accent-strong);
 }
 
+.image-button:disabled,
 .send-button:disabled {
   cursor: not-allowed;
   opacity: 0.48;
@@ -343,10 +433,11 @@ button {
     padding: 10px;
   }
 
-  .composer {
+  .composer-row {
     gap: 10px;
   }
 
+  .image-button,
   .send-button {
     width: 42px;
     height: 42px;

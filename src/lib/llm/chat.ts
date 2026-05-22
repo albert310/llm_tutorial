@@ -12,7 +12,17 @@ function buildMessages(request: ChatRequest): ChatCompletionMessageParam[] {
   }
 
   for (const message of request.messages) {
-    messages.push({ role: message.role, content: message.content });
+    switch (message.role) {
+      case "user":
+        messages.push({ role: "user", content: message.content });
+        break;
+      case "assistant":
+        messages.push({ role: "assistant", content: message.content });
+        break;
+      case "system":
+        messages.push({ role: "system", content: message.content });
+        break;
+    }
   }
 
   return messages;
