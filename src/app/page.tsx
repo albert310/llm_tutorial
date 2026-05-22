@@ -10,7 +10,7 @@ import {
   useRef,
   useState
 } from "react";
-import { ChevronLeft, ChevronRight, ImagePlus, Send, X } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight, ImagePlus, Send, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
@@ -41,6 +41,67 @@ type ChatContentPart =
         detail: "low";
       };
     };
+
+type LearningIntakeOption = {
+  id: string;
+  label: string;
+};
+
+type LearningIntakeQuestion = {
+  id: string;
+  label: string;
+  question: string;
+  options: LearningIntakeOption[];
+};
+
+type LearningGoalIntake = {
+  canPlanDirectly: boolean;
+  prerequisiteChecks: LearningIntakeQuestion[];
+  clarificationChecks: LearningIntakeQuestion[];
+  learningGoal:
+    | {
+        topic: string;
+        question: string;
+        options: LearningIntakeOption[];
+      }
+    | null;
+};
+
+type LearningIntakeAnswer = {
+  optionId: string;
+  freeAnswer: string;
+};
+
+type LoggedLearningIntakeAnswer = {
+  questionId: string;
+  answer:
+    | {
+        type: "option";
+        optionId: string;
+        label: string;
+      }
+    | {
+        type: "free_text";
+        text: string;
+      };
+};
+
+type LearningPlanStatus = "answering" | "planning" | "ready";
+
+type LearningPlanNode = {
+  id: string;
+  title: string;
+  learningGoal: string;
+  children: LearningPlanNode[];
+};
+
+type LearningPlan = {
+  title: string;
+  summary: string;
+  parts: LearningPlanNode[];
+};
+
+const FREE_ANSWER_OPTION_ID = "__free_answer__";
 
 function createId() {
   return crypto.randomUUID();
@@ -173,9 +234,45 @@ function MessageContent({ message }: { message: ChatMessage }) {
   );
 }
 
+function learningPlanNodesToMarkdown(
+  nodes: LearningPlanNode[],
+  parentNumbers: number[] = []
+): string[] {
+  return nodes.flatMap((node, index) => {
+    const numbers = [...parentNumbers, index + 1];
+    const label = `${numbers.join(".")} ${node.title}`;
+    const line = parentNumbers.length === 0 ? `**${label}**` : label;
+
+    return [
+      `${"&emsp;".repeat(parentNumbers.length)}${line}`,
+      ...learningPlanNodesToMarkdown(node.children, numbers)
+    ];
+  });
+}
+
+function learningPlanToMarkdown(plan: LearningPlan): string {
+  return [
+    `## ${plan.title}`,
+    plan.summary,
+    learningPlanNodesToMarkdown(plan.parts).join("  \n")
+  ].join("\n\n");
+}
+
 export default function Home() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
+  const [learningGoal, setLearningGoal] = useState("");
+  const [isLearningGoalSubmitting, setIsLearningGoalSubmitting] = useState(false);
+  const [learningGoalIntake, setLearningGoalIntake] = useState<LearningGoalIntake | null>(null);
+  const [learningIntakeAnswers, setLearningIntakeAnswers] = useState<
+    Record<string, LearningIntakeAnswer>
+  >({});
+  const [missingIntakeQuestionIds, setMissingIntakeQuestionIds] = useState<string[]>([]);
+  const [intakeAnswerError, setIntakeAnswerError] = useState("");
+  const [isIntakeAnswersSubmitting, setIsIntakeAnswersSubmitting] = useState(false);
+  const [learningPlanStatus, setLearningPlanStatus] =
+    useState<LearningPlanStatus>("answering");
+  const [learningPlan, setLearningPlan] = useState<LearningPlan | null>(null);
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isFunctionRailOpen, setIsFunctionRailOpen] = useState(true);
@@ -183,6 +280,7 @@ export default function Home() {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const canSend = Boolean(input.trim() || pendingImages.length) && !isStreaming;
+  const isChatEnabled = false;
 
   useEffect(() => {
     scrollRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -320,6 +418,205 @@ export default function Home() {
     }
   }
 
+  async function handleLearningGoalSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const goal = learningGoal.trim();
+    if (!goal || isLearningGoalSubmitting) {
+      return;
+    }
+
+    setIsLearningGoalSubmitting(true);
+    setLearningGoalIntake(null);
+    setLearningIntakeAnswers({});
+    setMissingIntakeQuestionIds([]);
+    setIntakeAnswerError("");
+    setLearningPlanStatus("answering");
+    setLearningPlan(null);
+
+    try {
+      const response = await fetch("/api/learning-goal/intake", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ goal })
+      });
+
+      if (!response.ok) {
+        throw new Error(`学习目标分析失败：${response.status}`);
+      }
+
+      const payload = (await response.json()) as { data?: LearningGoalIntake };
+      if (!payload.data) {
+        throw new Error("学习目标分析结果为空。");
+      }
+
+      setLearningGoalIntake(payload.data);
+      if (
+        payload.data.canPlanDirectly ||
+        (payload.data.prerequisiteChecks.length === 0 &&
+          payload.data.clarificationChecks.length === 0 &&
+          !payload.data.learningGoal)
+      ) {
+        void startLearningPlan(goal, []);
+      }
+    } catch (caught) {
+      console.error(caught);
+    } finally {
+      setIsLearningGoalSubmitting(false);
+    }
+  }
+
+  function selectIntakeOption(questionId: string, optionId: string) {
+    setLearningIntakeAnswers((current) => ({
+      ...current,
+      [questionId]: {
+        optionId,
+        freeAnswer: current[questionId]?.freeAnswer ?? ""
+      }
+    }));
+    setMissingIntakeQuestionIds((current) =>
+      current.filter((candidate) => candidate !== questionId)
+    );
+    setIntakeAnswerError("");
+  }
+
+  function updateFreeIntakeAnswer(questionId: string, freeAnswer: string) {
+    setLearningIntakeAnswers((current) => ({
+      ...current,
+      [questionId]: {
+        optionId: FREE_ANSWER_OPTION_ID,
+        freeAnswer
+      }
+    }));
+    if (freeAnswer.trim()) {
+      setMissingIntakeQuestionIds((current) =>
+        current.filter((candidate) => candidate !== questionId)
+      );
+      setIntakeAnswerError("");
+    }
+  }
+
+  const intakeQuestions = learningGoalIntake
+    ? [
+        ...learningGoalIntake.prerequisiteChecks,
+        ...learningGoalIntake.clarificationChecks,
+        ...(learningGoalIntake.learningGoal
+          ? [
+              {
+                id: "learning-goal-depth",
+                label: learningGoalIntake.learningGoal.topic,
+                question: learningGoalIntake.learningGoal.question,
+                options: learningGoalIntake.learningGoal.options
+              }
+            ]
+          : [])
+      ]
+    : [];
+
+  function buildLoggedIntakeAnswers() {
+    return intakeQuestions.map<LoggedLearningIntakeAnswer | null>((question) => {
+      const answer = learningIntakeAnswers[question.id];
+      if (!answer) {
+        return null;
+      }
+
+      if (answer.optionId === FREE_ANSWER_OPTION_ID) {
+        const text = answer.freeAnswer.trim();
+        if (!text) {
+          return null;
+        }
+
+        return {
+          questionId: question.id,
+          answer: {
+            type: "free_text",
+            text
+          }
+        };
+      }
+
+      const option = question.options.find((candidate) => candidate.id === answer.optionId);
+      if (!option) {
+        return null;
+      }
+
+      return {
+        questionId: question.id,
+        answer: {
+          type: "option",
+          optionId: option.id,
+          label: option.label
+        }
+      };
+    });
+  }
+
+  async function confirmIntakeAnswers() {
+    if (isIntakeAnswersSubmitting) {
+      return;
+    }
+
+    const answers = buildLoggedIntakeAnswers();
+    const missingQuestionIds = intakeQuestions
+      .filter((_, index) => answers[index] === null)
+      .map((question) => question.id);
+
+    if (missingQuestionIds.length > 0) {
+      setMissingIntakeQuestionIds(missingQuestionIds);
+      setIntakeAnswerError("还有题目未回答，请完成后再确认。");
+      return;
+    }
+
+    await startLearningPlan(
+      learningGoal.trim(),
+      answers.filter((answer): answer is LoggedLearningIntakeAnswer => answer !== null)
+    );
+  }
+
+  async function startLearningPlan(goal: string, answers: LoggedLearningIntakeAnswer[]) {
+    const body = {
+      goal,
+      answers
+    };
+    setIsIntakeAnswersSubmitting(true);
+    setIntakeAnswerError("");
+    setLearningPlanStatus("planning");
+    setLearningPlan(null);
+
+    try {
+      const response = await fetch("/api/learning-goal/answers", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body)
+      });
+
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => null)) as
+          | { error?: { message?: string } }
+          | null;
+        throw new Error(payload?.error?.message ?? `学习选择记录失败：${response.status}`);
+      }
+
+      const payload = (await response.json()) as { data?: LearningPlan };
+      if (!payload.data) {
+        throw new Error("学习计划结果为空。");
+      }
+
+      setLearningPlan(payload.data);
+      setLearningPlanStatus("ready");
+    } catch (caught) {
+      console.error(caught);
+      setLearningPlanStatus("answering");
+      setIntakeAnswerError("确认失败，请稍后重试。");
+    } finally {
+      setIsIntakeAnswersSubmitting(false);
+    }
+  }
+
   return (
     <main className="chat-page">
       <div className={`chat-workspace ${isFunctionRailOpen ? "" : "function-rail-closed"}`}>
@@ -337,7 +634,149 @@ export default function Home() {
           <div className="function-rail-body" />
         </aside>
 
-        <section className="chat-shell" aria-label="LLM 对话">
+        {!isChatEnabled && learningGoalIntake && learningPlanStatus !== "answering" ? (
+          <section className="learning-plan-stage" aria-label="学习计划">
+            {learningPlanStatus === "planning" ? (
+              <div className="learning-plan-research" aria-label="正在规划学习计划" role="status">
+                <div className="learning-plan-research-card" aria-hidden="true">
+                  <div className="learning-plan-research-label">
+                    <span>正在生成学习计划</span>
+                    <span className="learning-plan-thinking-dots">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  </div>
+                  <div className="learning-plan-research-body">
+                    <div className="learning-plan-research-lines">
+                      {Array.from({ length: 34 }, (_, index) => (
+                        <span
+                          key={index}
+                          style={{ animationDelay: `${index * -0.25}s` }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : learningPlan ? (
+              <article className="learning-plan-card">
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                  {learningPlanToMarkdown(learningPlan)}
+                </ReactMarkdown>
+              </article>
+            ) : null}
+          </section>
+        ) : !isChatEnabled ? (
+          <section className="learning-goal-stage" aria-label="学习目标">
+            <div className="learning-goal-dialog">
+              {!learningGoalIntake ? (
+                <>
+                  <h1>你想学习什么？</h1>
+                  <form className="learning-goal-form" onSubmit={handleLearningGoalSubmit}>
+                    <div
+                      className={`learning-goal-row ${
+                        isLearningGoalSubmitting ? "is-thinking" : ""
+                      }`}
+                    >
+                      <input
+                        className="learning-goal-field"
+                        value={learningGoal}
+                        onChange={(event) => setLearningGoal(event.target.value)}
+                        placeholder="描述你的学习目标"
+                        aria-label="学习目标"
+                        disabled={isLearningGoalSubmitting}
+                        autoFocus
+                      />
+                      <button
+                        className="learning-goal-submit"
+                        type="submit"
+                        title="继续"
+                        aria-label="继续"
+                        disabled={!learningGoal.trim() || isLearningGoalSubmitting}
+                      >
+                        {isLearningGoalSubmitting ? (
+                          <span className="learning-goal-thinking-dots" aria-hidden="true">
+                            <i />
+                            <i />
+                            <i />
+                          </span>
+                        ) : (
+                          <ArrowRight size={20} />
+                        )}
+                      </button>
+                    </div>
+                  </form>
+                </>
+              ) : learningPlanStatus === "answering" ? (
+                <section className="learning-intake-panel" aria-label="学习需求选择题">
+                  {intakeQuestions.map((question, index) => {
+                    const answer = learningIntakeAnswers[question.id];
+
+                    return (
+                      <fieldset
+                        className={`learning-intake-question ${
+                          missingIntakeQuestionIds.includes(question.id) ? "is-missing" : ""
+                        }`}
+                        key={question.id}
+                      >
+                        <legend>
+                          <span>{index + 1}</span>
+                          {question.question}
+                        </legend>
+                        <div className="learning-intake-options">
+                          {question.options.map((option) => (
+                            <label className="learning-intake-option" key={option.id}>
+                              <input
+                                type="radio"
+                                name={question.id}
+                                checked={answer?.optionId === option.id}
+                                onChange={() => selectIntakeOption(question.id, option.id)}
+                              />
+                              <span>{option.label}</span>
+                            </label>
+                          ))}
+                          <input
+                            className={`learning-intake-free-answer ${
+                              answer?.optionId === FREE_ANSWER_OPTION_ID ? "is-selected" : ""
+                            }`}
+                            value={
+                              answer?.optionId === FREE_ANSWER_OPTION_ID
+                                ? answer.freeAnswer
+                                : ""
+                            }
+                            onFocus={() =>
+                              selectIntakeOption(question.id, FREE_ANSWER_OPTION_ID)
+                            }
+                            onChange={(event) =>
+                              updateFreeIntakeAnswer(question.id, event.target.value)
+                            }
+                            placeholder="其他"
+                            aria-label={`${question.label}其他回答`}
+                          />
+                        </div>
+                      </fieldset>
+                    );
+                  })}
+                  <footer className="learning-intake-actions">
+                    {intakeAnswerError ? (
+                      <p className="learning-intake-error">{intakeAnswerError}</p>
+                    ) : null}
+                    <button
+                      className="learning-intake-confirm"
+                      type="button"
+                      onClick={() => void confirmIntakeAnswers()}
+                      disabled={isIntakeAnswersSubmitting}
+                    >
+                      确认
+                    </button>
+                  </footer>
+                </section>
+              ) : null}
+            </div>
+          </section>
+        ) : (
+          <section className="chat-shell" aria-label="LLM 对话">
           <div className="messages" aria-live="polite">
             <div className="message-stack">
               {messages.length === 0 ? (
@@ -438,7 +877,8 @@ export default function Home() {
             </form>
             {error ? <div className="composer-meta error-text">{error}</div> : null}
           </footer>
-        </section>
+          </section>
+        )}
       </div>
     </main>
   );

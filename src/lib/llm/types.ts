@@ -89,6 +89,38 @@ export const quizGenerateRequestSchema = z.object({
 
 export type QuizGenerateRequest = z.infer<typeof quizGenerateRequestSchema>;
 
+export const learningGoalIntakeRequestSchema = z.object({
+  goal: z.string().trim().min(1).max(500)
+});
+
+export type LearningGoalIntakeRequest = z.infer<typeof learningGoalIntakeRequestSchema>;
+
+export const learningGoalIntakeAnswersRequestSchema = z.object({
+  goal: z.string().trim().min(1).max(500),
+  answers: z
+    .array(
+      z.object({
+        questionId: z.string().min(1),
+        answer: z.discriminatedUnion("type", [
+          z.object({
+            type: z.literal("option"),
+            optionId: z.string().min(1),
+            label: z.string().min(1)
+          }),
+          z.object({
+            type: z.literal("free_text"),
+            text: z.string().trim().min(1).max(500)
+          })
+        ])
+      })
+    )
+    .default([])
+});
+
+export type LearningGoalIntakeAnswersRequest = z.infer<
+  typeof learningGoalIntakeAnswersRequestSchema
+>;
+
 export const answerEvaluateRequestSchema = z.object({
   question: z.string().min(1),
   referenceAnswer: z.string().optional(),

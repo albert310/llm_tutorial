@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { createChatCompletion } from "./chat";
-import type { AnswerEvaluateRequest, QuizGenerateRequest } from "./types";
+import { getOpenAIClient } from "./client";
+import type {
+  AnswerEvaluateRequest,
+  LearningGoalIntakeAnswersRequest,
+  LearningGoalIntakeRequest,
+  QuizGenerateRequest
+} from "./types";
 
 export const quizSchema = z.object({
   title: z.string(),
@@ -30,6 +36,193 @@ export const answerEvaluationSchema = z.object({
 
 export type AnswerEvaluation = z.infer<typeof answerEvaluationSchema>;
 
+const intakeOptionSchema = z.object({
+  id: z.string(),
+  label: z.string()
+});
+
+export const learningGoalIntakeSchema = z.object({
+  canPlanDirectly: z.boolean(),
+  prerequisiteChecks: z.array(
+    z.object({
+      id: z.string(),
+      label: z.string(),
+      question: z.string(),
+      options: z.array(intakeOptionSchema).min(2)
+    })
+  ),
+  clarificationChecks: z.array(
+    z.object({
+      id: z.string(),
+      label: z.string(),
+      question: z.string(),
+      options: z.array(intakeOptionSchema).min(2)
+    })
+  ),
+  learningGoal: z.object({
+    topic: z.string(),
+    question: z.string(),
+    options: z.array(intakeOptionSchema).min(2)
+  }).nullable()
+});
+
+export type LearningGoalIntake = z.infer<typeof learningGoalIntakeSchema>;
+
+export type LearningPlanNode = {
+  id: string;
+  title: string;
+  learningGoal: string;
+  children: LearningPlanNode[];
+};
+
+const learningPlanNodeSchema: z.ZodType<LearningPlanNode> = z.lazy(() =>
+  z.object({
+    id: z.string(),
+    title: z.string(),
+    learningGoal: z.string(),
+    children: z.array(learningPlanNodeSchema)
+  })
+);
+
+export const learningPlanSchema = z.object({
+  title: z.string(),
+  summary: z.string(),
+  parts: z.array(learningPlanNodeSchema).min(1)
+});
+
+export type LearningPlan = z.infer<typeof learningPlanSchema>;
+
+const learningGoalIntakeResponseFormat = {
+  type: "json_schema",
+  json_schema: {
+    name: "learning_goal_intake",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        canPlanDirectly: { type: "boolean" },
+        prerequisiteChecks: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              id: { type: "string" },
+              label: { type: "string" },
+              question: { type: "string" },
+              options: {
+                type: "array",
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: "string" },
+                    label: { type: "string" }
+                  },
+                  required: ["id", "label"]
+                }
+              }
+            },
+            required: ["id", "label", "question", "options"]
+          }
+        },
+        clarificationChecks: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              id: { type: "string" },
+              label: { type: "string" },
+              question: { type: "string" },
+              options: {
+                type: "array",
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: "string" },
+                    label: { type: "string" }
+                  },
+                  required: ["id", "label"]
+                }
+              }
+            },
+            required: ["id", "label", "question", "options"]
+          }
+        },
+        learningGoal: {
+          anyOf: [
+            {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                topic: { type: "string" },
+                question: { type: "string" },
+                options: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    additionalProperties: false,
+                    properties: {
+                      id: { type: "string" },
+                      label: { type: "string" }
+                    },
+                    required: ["id", "label"]
+                  }
+                }
+              },
+              required: ["topic", "question", "options"]
+            },
+            {
+              type: "null"
+            }
+          ]
+        }
+      },
+      required: ["canPlanDirectly", "prerequisiteChecks", "clarificationChecks", "learningGoal"]
+    }
+  }
+} as const;
+
+const learningPlanResponseFormat = {
+  type: "json_schema",
+  json_schema: {
+    name: "learning_plan",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        title: { type: "string" },
+        summary: { type: "string" },
+        parts: {
+          type: "array",
+          items: { $ref: "#/$defs/learningPlanNode" }
+        }
+      },
+      required: ["title", "summary", "parts"],
+      $defs: {
+        learningPlanNode: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            learningGoal: { type: "string" },
+            children: {
+              type: "array",
+              items: { $ref: "#/$defs/learningPlanNode" }
+            }
+          },
+          required: ["id", "title", "learningGoal", "children"]
+        }
+      }
+    }
+  }
+} as const;
+
 function stripJsonFence(content: string): string {
   const trimmed = content.trim();
   if (!trimmed.startsWith("```")) {
@@ -43,7 +236,12 @@ function stripJsonFence(content: string): string {
 }
 
 function parseJsonFromContent<T>(content: string, schema: z.ZodType<T>): T {
-  const parsed = JSON.parse(stripJsonFence(content)) as unknown;
+  const json = stripJsonFence(content);
+  if (!json) {
+    throw new Error("The model returned empty JSON content.");
+  }
+
+  const parsed = JSON.parse(json) as unknown;
   return schema.parse(parsed);
 }
 
@@ -76,6 +274,90 @@ export async function generateQuiz(request: QuizGenerateRequest): Promise<Quiz> 
 
   const content = response.choices[0]?.message?.content ?? "";
   return parseJsonFromContent(content, quizSchema);
+}
+
+export async function analyzeLearningGoal(
+  request: LearningGoalIntakeRequest
+): Promise<LearningGoalIntake> {
+  const response = await getOpenAIClient().chat.completions.create({
+    model: "gpt-5.4",
+    reasoning_effort: "high",
+    max_completion_tokens: 2200,
+    response_format: learningGoalIntakeResponseFormat,
+    messages: [
+      {
+        role: "system",
+        content:
+          "你为学习软件设计首轮学习需求澄清。先判断用户给出的学习目标是否已经足够详细，足以直接制定学习计划；不要为了提问而提问。如果目标已经明确给出学习主题、目标深度，且基础情况足以从计划中合理安排，则 canPlanDirectly 为 true，prerequisiteChecks 和 clarificationChecks 返回空数组，learningGoal 返回 null。只有当缺少的信息会明显改变学习路径时才生成选择题。每一道选择题只能询问一个清晰维度，不要把多个方向的问题杂糅在一起；例如微积分掌握程度和线性代数掌握程度必须拆成两道题，不能合并成一道题。前置知识检查放入 prerequisiteChecks，可生成零个或多个，应分别询问用户当前掌握程度，并给出简短、互斥、可选择的掌握程度选项；如果用户已经说明了相关基础，就不要重复询问。学习目标深度问题放入 learningGoal，也可以不生成；如果用户已经说明想科普了解、系统学习、应用实践或科研准备等目标深度，则 learningGoal 返回 null。除前置知识和学习目标深度外，如果还有会显著改变学习计划的必要信息，也可以生成选择题并放入 clarificationChecks，例如学习侧重点、应用场景、时间约束或已有实践背景；同样必须单题单维度，不要询问与学习路径弱相关的信息。只要仍有任一选择题需要询问，canPlanDirectly 就为 false。所有用户可见文本使用简体中文。"
+      },
+      {
+        role: "user",
+        content: request.goal
+      }
+    ]
+  });
+
+  const content = response.choices[0]?.message?.content ?? "";
+  return parseJsonFromContent(content, learningGoalIntakeSchema);
+}
+
+export async function generateLearningPlan(
+  request: LearningGoalIntakeAnswersRequest
+): Promise<LearningPlan> {
+  const messages = [
+    {
+      role: "system" as const,
+      content:
+        "你为学习软件制定学习计划。根据用户的学习目标和澄清答案，输出一个可以被前端渲染成多级列表的 JSON 学习计划。顶层 parts 是主要阶段；每个节点都必须有独立、可验证的 learningGoal，而不是只写主题名。children 表示更细的子部分，叶子节点的 children 必须为空数组。id 必须按层级编号，例如 part1、part1.1、part1.1.1，并与 children 层级一致。学习计划必须沿着用户真正想学的领域持续推进：不要默认先安排一长段只学前置知识的预备课。前置知识应按需穿插，在即将使用它们的主线内容之前或与之并列安排，并尽快把它们连接到目标领域中的可理解现象、模型或任务。在推进主要知识时，要同时重视基础知识的构建：不要只给用户快速接触主线的表层路径，也不要让关键概念、基本方法、必要工具和后续理解所依赖的基础训练被跳过。基础内容必须围绕主要学习内容，直接支撑该领域的理解、推导、建模、分析或研究能力，并在学习计划中形成可积累、可迁移的支撑；不要把外围工作流、通用工具使用、资料检索平台、写作排版语法或与核心学习路径弱相关的技能当作基础知识节点。例如用户目标是把粒子物理学学到科研程度时，可以纳入必要的量子场论、群论和实验数据分析基础，但不要因为科研目标就加入 arXiv 使用、LaTeX 语法这类外围技能。每个顶层 part 都应让用户在目标领域本身获得清晰进展和正反馈；除非用户基础完全不足以开始，否则第一个 part 就应包含目标领域的入门内容。层级深度应服务于学习路径，通常使用 2 到 4 层；不要为了凑层级拆出空泛节点，也不要为了压缩输出遗漏完成目标所需的关键节点。title 和 learningGoal 保持简洁，避免重复解释。summary 简短说明这份学习计划如何适配用户基础、目标和前置知识穿插策略。所有用户可见文本使用简体中文。"
+    },
+    {
+      role: "user" as const,
+      content: JSON.stringify({
+        learningGoal: request.goal,
+        intakeAnswers: request.answers
+      })
+    }
+  ];
+
+  const completionTokenBudgets = [9000, 14000];
+  let lastError: unknown;
+
+  for (const [attempt, maxCompletionTokens] of completionTokenBudgets.entries()) {
+    const response = await getOpenAIClient().chat.completions.create({
+      model: "gpt-5.4",
+      reasoning_effort: "medium",
+      max_completion_tokens: maxCompletionTokens,
+      response_format: learningPlanResponseFormat,
+      messages
+    });
+
+    const content = response.choices[0]?.message?.content ?? "";
+    if (!content.trim()) {
+      console.warn("[learning-plan-empty-response]", {
+        attempt: attempt + 1,
+        finishReason: response.choices[0]?.finish_reason ?? null,
+        usage: response.usage ?? null
+      });
+      lastError = new Error("The model returned empty JSON content.");
+      continue;
+    }
+
+    try {
+      return parseJsonFromContent(content, learningPlanSchema);
+    } catch (error) {
+      console.warn("[learning-plan-parse-error]", {
+        attempt: attempt + 1,
+        finishReason: response.choices[0]?.finish_reason ?? null,
+        usage: response.usage ?? null,
+        error
+      });
+      lastError = error;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Learning plan generation did not return valid JSON.");
 }
 
 export async function evaluateAnswer(request: AnswerEvaluateRequest): Promise<AnswerEvaluation> {
