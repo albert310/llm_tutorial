@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { learningPlanSchema } from "@/lib/learning-plan/schema";
 
 export const reasoningEffortSchema = z.enum([
   "none",
@@ -119,6 +120,21 @@ export const learningGoalIntakeAnswersRequestSchema = z.object({
 
 export type LearningGoalIntakeAnswersRequest = z.infer<
   typeof learningGoalIntakeAnswersRequestSchema
+>;
+
+export const learningPlanAssistantMessageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string().trim().min(1).max(4000)
+});
+
+export const learningPlanAssistantRequestSchema = z.object({
+  goal: z.string().trim().min(1).max(500),
+  plan: learningPlanSchema,
+  messages: z.array(learningPlanAssistantMessageSchema).min(1).max(40)
+});
+
+export type LearningPlanAssistantRequest = z.infer<
+  typeof learningPlanAssistantRequestSchema
 >;
 
 export const answerEvaluateRequestSchema = z.object({

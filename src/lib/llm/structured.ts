@@ -1,8 +1,15 @@
 import { z } from "zod";
+import {
+  learningPlanAssistantResultSchema,
+  learningPlanSchema,
+  type LearningPlan,
+  type LearningPlanAssistantResult
+} from "@/lib/learning-plan/schema";
 import { createChatCompletion } from "./chat";
 import { getOpenAIClient } from "./client";
 import type {
   AnswerEvaluateRequest,
+  LearningPlanAssistantRequest,
   LearningGoalIntakeAnswersRequest,
   LearningGoalIntakeRequest,
   QuizGenerateRequest
@@ -67,30 +74,6 @@ export const learningGoalIntakeSchema = z.object({
 });
 
 export type LearningGoalIntake = z.infer<typeof learningGoalIntakeSchema>;
-
-export type LearningPlanNode = {
-  id: string;
-  title: string;
-  learningGoal: string;
-  children: LearningPlanNode[];
-};
-
-const learningPlanNodeSchema: z.ZodType<LearningPlanNode> = z.lazy(() =>
-  z.object({
-    id: z.string(),
-    title: z.string(),
-    learningGoal: z.string(),
-    children: z.array(learningPlanNodeSchema)
-  })
-);
-
-export const learningPlanSchema = z.object({
-  title: z.string(),
-  summary: z.string(),
-  parts: z.array(learningPlanNodeSchema).min(1)
-});
-
-export type LearningPlan = z.infer<typeof learningPlanSchema>;
 
 const learningGoalIntakeResponseFormat = {
   type: "json_schema",
@@ -223,6 +206,62 @@ const learningPlanResponseFormat = {
   }
 } as const;
 
+const learningPlanAssistantResponseFormat = {
+  type: "json_schema",
+  json_schema: {
+    name: "learning_plan_assistant",
+    strict: true,
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: "string",
+          enum: ["reply", "update_learning_plan"]
+        },
+        message: { type: "string" },
+        updatedPlan: {
+          anyOf: [
+            {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                title: { type: "string" },
+                summary: { type: "string" },
+                parts: {
+                  type: "array",
+                  items: { $ref: "#/$defs/learningPlanNode" }
+                }
+              },
+              required: ["title", "summary", "parts"]
+            },
+            {
+              type: "null"
+            }
+          ]
+        }
+      },
+      required: ["action", "message", "updatedPlan"],
+      $defs: {
+        learningPlanNode: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            learningGoal: { type: "string" },
+            children: {
+              type: "array",
+              items: { $ref: "#/$defs/learningPlanNode" }
+            }
+          },
+          required: ["id", "title", "learningGoal", "children"]
+        }
+      }
+    }
+  }
+} as const;
+
 function stripJsonFence(content: string): string {
   const trimmed = content.trim();
   if (!trimmed.startsWith("```")) {
@@ -282,7 +321,6 @@ export async function analyzeLearningGoal(
   const response = await getOpenAIClient().chat.completions.create({
     model: "gpt-5.4",
     reasoning_effort: "high",
-    max_completion_tokens: 2200,
     response_format: learningGoalIntakeResponseFormat,
     messages: [
       {
@@ -308,7 +346,7 @@ export async function generateLearningPlan(
     {
       role: "system" as const,
       content:
-        "你为学习软件制定学习计划。根据用户的学习目标和澄清答案，输出一个可以被前端渲染成多级列表的 JSON 学习计划。顶层 parts 是主要阶段；每个节点都必须有独立、可验证的 learningGoal，而不是只写主题名。children 表示更细的子部分，叶子节点的 children 必须为空数组。id 必须按层级编号，例如 part1、part1.1、part1.1.1，并与 children 层级一致。学习计划必须沿着用户真正想学的领域持续推进：不要默认先安排一长段只学前置知识的预备课。前置知识应按需穿插，在即将使用它们的主线内容之前或与之并列安排，并尽快把它们连接到目标领域中的可理解现象、模型或任务。在推进主要知识时，要同时重视基础知识的构建：不要只给用户快速接触主线的表层路径，也不要让关键概念、基本方法、必要工具和后续理解所依赖的基础训练被跳过。基础内容必须围绕主要学习内容，直接支撑该领域的理解、推导、建模、分析或研究能力，并在学习计划中形成可积累、可迁移的支撑；不要把外围工作流、通用工具使用、资料检索平台、写作排版语法或与核心学习路径弱相关的技能当作基础知识节点。例如用户目标是把粒子物理学学到科研程度时，可以纳入必要的量子场论、群论和实验数据分析基础，但不要因为科研目标就加入 arXiv 使用、LaTeX 语法这类外围技能。每个顶层 part 都应让用户在目标领域本身获得清晰进展和正反馈；除非用户基础完全不足以开始，否则第一个 part 就应包含目标领域的入门内容。层级深度应服务于学习路径，通常使用 2 到 4 层；不要为了凑层级拆出空泛节点，也不要为了压缩输出遗漏完成目标所需的关键节点。title 和 learningGoal 保持简洁，避免重复解释。summary 简短说明这份学习计划如何适配用户基础、目标和前置知识穿插策略。所有用户可见文本使用简体中文。"
+        "你为学习软件制定学习计划。根据用户的学习目标和澄清答案，输出一个可以被前端渲染成多级列表的 JSON 学习计划。顶层 parts 是主要阶段；每个节点都必须有独立、可验证的 learningGoal，而不是只写主题名。children 表示更细的子部分，叶子节点的 children 必须为空数组。id 必须按层级编号，例如 part1、part1.1、part1.1.1，并与 children 层级一致。学习计划必须沿着用户真正想学的领域持续推进：不要默认先安排一长段只学前置知识的预备课。前置知识应按需穿插，在即将使用它们的主线内容之前或与之并列安排，并尽快把它们连接到目标领域中的可理解现象、模型或任务。在推进主要知识时，要同时重视基础知识的构建：不要只给用户快速接触主线的表层路径，也不要让关键概念、基本方法、必要工具和后续理解所依赖的基础训练被跳过。基础内容必须围绕主要学习内容，直接支撑该领域的理解、推导、建模、分析或研究能力，并在学习计划中形成可积累、可迁移的支撑；不要把外围工作流、通用工具使用、资料检索平台、写作排版语法或与核心学习路径弱相关的技能当作基础知识节点。例如用户目标是把粒子物理学学到科研程度时，可以纳入必要的量子场论、群论和实验数据分析基础，但不要因为科研目标就加入 arXiv 使用、LaTeX 语法这类外围技能。每个顶层 part 都应让用户在目标领域本身获得清晰进展和正反馈；除非用户基础完全不足以开始，否则第一个 part 就应包含目标领域的入门内容。层级深度必须由学习内容本身决定，而不是套固定模板：如果某个阶段内容很多、内部有清晰的先后依赖或可独立验证的子目标，就继续向下细分，可以使用很多层；如果某个阶段已经足够明确、继续拆分只会制造空泛目录，就不要再分，必要时也可以只有顶层节点。不要为了保持层级整齐而强行让不同分支拥有相同深度，也不要为了压缩输出遗漏完成目标所需的关键节点。title 和 learningGoal 保持简洁，避免重复解释。summary 简短说明这份学习计划如何适配用户基础、目标和前置知识穿插策略。所有用户可见文本使用简体中文。"
     },
     {
       role: "user" as const,
@@ -319,14 +357,13 @@ export async function generateLearningPlan(
     }
   ];
 
-  const completionTokenBudgets = [9000, 14000];
+  const attempts = 2;
   let lastError: unknown;
 
-  for (const [attempt, maxCompletionTokens] of completionTokenBudgets.entries()) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     const response = await getOpenAIClient().chat.completions.create({
       model: "gpt-5.4",
       reasoning_effort: "medium",
-      max_completion_tokens: maxCompletionTokens,
       response_format: learningPlanResponseFormat,
       messages
     });
@@ -358,6 +395,61 @@ export async function generateLearningPlan(
   throw lastError instanceof Error
     ? lastError
     : new Error("Learning plan generation did not return valid JSON.");
+}
+
+export async function chatWithLearningPlan(
+  request: LearningPlanAssistantRequest
+): Promise<LearningPlanAssistantResult> {
+  const history = request.messages
+    .map((message) => `${message.role === "assistant" ? "助手" : "用户"}：${message.content}`)
+    .join("\n");
+
+  const prompt = [
+    `学习目标：${request.goal}`,
+    "当前学习计划（JSON）：",
+    JSON.stringify(request.plan, null, 2),
+    "",
+    "对话历史：",
+    history
+  ].join("\n");
+
+  const attempts = 2;
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const response = await getOpenAIClient().chat.completions.create({
+      model: "gpt-5.4",
+      reasoning_effort: "medium",
+      response_format: learningPlanAssistantResponseFormat,
+      messages: [
+        {
+          role: "system",
+          content:
+            "你是学习计划工作台里的助手。你需要在两种行为中二选一：1) 如果用户是在提问、讨论、要求解释或征求建议，只返回 action=reply，并给出简洁直接的中文回复，updatedPlan 必须为 null。2) 如果用户明确要求修改、重排、细化、压缩、扩展、替换或重写当前学习计划，就返回 action=update_learning_plan，并在 updatedPlan 中给出一份完整、合法、可直接渲染的新学习计划，同时 message 要简洁说明你做了什么。修改计划时，优先保留未受影响部分的结构和 id；只有在确实需要时才新增、删除或重排节点。不要输出 markdown，不要输出解释性前缀，只返回符合 schema 的 JSON。"
+        },
+        {
+          role: "user",
+          content: prompt
+        }
+      ]
+    });
+
+    const content = response.choices[0]?.message?.content ?? "";
+    if (!content.trim()) {
+      lastError = new Error("The model returned empty JSON content.");
+      continue;
+    }
+
+    try {
+      return parseJsonFromContent(content, learningPlanAssistantResultSchema);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Learning plan assistant did not return valid JSON.");
 }
 
 export async function evaluateAnswer(request: AnswerEvaluateRequest): Promise<AnswerEvaluation> {
