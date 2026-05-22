@@ -10,7 +10,7 @@ import {
   useRef,
   useState
 } from "react";
-import { ImagePlus, Send, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ImagePlus, Send, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
@@ -178,6 +178,7 @@ export default function Home() {
   const [input, setInput] = useState("");
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [isFunctionRailOpen, setIsFunctionRailOpen] = useState(true);
   const [error, setError] = useState("");
   const imageInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -321,108 +322,124 @@ export default function Home() {
 
   return (
     <main className="chat-page">
-      <section className="chat-shell" aria-label="LLM 对话">
-        <div className="messages" aria-live="polite">
-          <div className="message-stack">
-            {messages.length === 0 ? (
-              <div className="empty-state">
-                <div className="empty-copy">
-                  <p>开始对话</p>
+      <div className={`chat-workspace ${isFunctionRailOpen ? "" : "function-rail-closed"}`}>
+        <aside className="function-rail" aria-label="功能栏">
+          <button
+            className="function-rail-toggle"
+            type="button"
+            onClick={() => setIsFunctionRailOpen((current) => !current)}
+            title={isFunctionRailOpen ? "收起功能栏" : "展开功能栏"}
+            aria-label={isFunctionRailOpen ? "收起功能栏" : "展开功能栏"}
+            aria-expanded={isFunctionRailOpen}
+          >
+            {isFunctionRailOpen ? <ChevronLeft size={18} /> : <ChevronRight size={18} />}
+          </button>
+          <div className="function-rail-body" />
+        </aside>
+
+        <section className="chat-shell" aria-label="LLM 对话">
+          <div className="messages" aria-live="polite">
+            <div className="message-stack">
+              {messages.length === 0 ? (
+                <div className="empty-state">
+                  <div className="empty-copy">
+                    <p>开始对话</p>
+                  </div>
                 </div>
-              </div>
-            ) : (
-              messages.map((message) => (
-                <article className={`message ${message.role}`} key={message.id}>
-                  <div className="bubble">
-                    {message.content || message.images?.length ? (
-                      <MessageContent message={message} />
-                    ) : (
-                      <span className="thinking">
-                        正在思考
-                        <span className="thinking-dots" aria-hidden="true">
-                          <i />
-                          <i />
-                          <i />
+              ) : (
+                messages.map((message) => (
+                  <article className={`message ${message.role}`} key={message.id}>
+                    <div className="bubble">
+                      {message.content || message.images?.length ? (
+                        <MessageContent message={message} />
+                      ) : (
+                        <span className="thinking">
+                          正在思考
+                          <span className="thinking-dots" aria-hidden="true">
+                            <i />
+                            <i />
+                            <i />
+                          </span>
                         </span>
-                      </span>
-                    )}
-                  </div>
-                </article>
-              ))
-            )}
-            <div ref={scrollRef} />
-          </div>
-        </div>
-
-        <footer className="composer-wrap">
-          <form className="composer" onSubmit={handleSubmit}>
-            {pendingImages.length ? (
-              <div className="composer-images" aria-label="待发送图片">
-                {pendingImages.map((image) => (
-                  <div className="composer-image" key={image.id}>
-                    <img alt={image.name} src={image.url} />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPendingImages((current) =>
-                          current.filter((candidate) => candidate.id !== image.id)
-                        )
-                      }
-                      title="移除图片"
-                      aria-label={`移除 ${image.name}`}
-                      disabled={isStreaming}
-                    >
-                      <X size={14} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-
-            <div className="composer-row">
-              <input
-                ref={imageInputRef}
-                className="image-input"
-                type="file"
-                accept="image/*"
-                multiple
-                onChange={handleImageInputChange}
-                disabled={isStreaming}
-              />
-              <button
-                className="image-button"
-                type="button"
-                onClick={() => imageInputRef.current?.click()}
-                disabled={isStreaming}
-                title="添加图片"
-                aria-label="添加图片"
-              >
-                <ImagePlus size={20} />
-              </button>
-              <textarea
-                className="composer-field"
-                value={input}
-                rows={1}
-                placeholder="输入问题，支持粘贴一张或多张图片"
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={handleKeyDown}
-                onPaste={handlePaste}
-                disabled={isStreaming}
-              />
-              <button
-                className="send-button"
-                type="submit"
-                disabled={!canSend}
-                title="发送"
-                aria-label="发送"
-              >
-                <Send size={20} />
-              </button>
+                      )}
+                    </div>
+                  </article>
+                ))
+              )}
+              <div ref={scrollRef} />
             </div>
-          </form>
-          {error ? <div className="composer-meta error-text">{error}</div> : null}
-        </footer>
-      </section>
+          </div>
+
+          <footer className="composer-wrap">
+            <form className="composer" onSubmit={handleSubmit}>
+              {pendingImages.length ? (
+                <div className="composer-images" aria-label="待发送图片">
+                  {pendingImages.map((image) => (
+                    <div className="composer-image" key={image.id}>
+                      <img alt={image.name} src={image.url} />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingImages((current) =>
+                            current.filter((candidate) => candidate.id !== image.id)
+                          )
+                        }
+                        title="移除图片"
+                        aria-label={`移除 ${image.name}`}
+                        disabled={isStreaming}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              <div className="composer-row">
+                <input
+                  ref={imageInputRef}
+                  className="image-input"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={handleImageInputChange}
+                  disabled={isStreaming}
+                />
+                <button
+                  className="image-button"
+                  type="button"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={isStreaming}
+                  title="添加图片"
+                  aria-label="添加图片"
+                >
+                  <ImagePlus size={20} />
+                </button>
+                <textarea
+                  className="composer-field"
+                  value={input}
+                  rows={1}
+                  placeholder="输入问题，支持粘贴一张或多张图片"
+                  onChange={(event) => setInput(event.target.value)}
+                  onKeyDown={handleKeyDown}
+                  onPaste={handlePaste}
+                  disabled={isStreaming}
+                />
+                <button
+                  className="send-button"
+                  type="submit"
+                  disabled={!canSend}
+                  title="发送"
+                  aria-label="发送"
+                >
+                  <Send size={20} />
+                </button>
+              </div>
+            </form>
+            {error ? <div className="composer-meta error-text">{error}</div> : null}
+          </footer>
+        </section>
+      </div>
     </main>
   );
 }
