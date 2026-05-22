@@ -46,10 +46,16 @@ function LearningPlanTree({ nodes }: { nodes: LearningPlanNode[] }) {
 type LearningPlanViewProps = {
   plan: LearningPlan;
   isSaved: boolean;
+  isSaving: boolean;
   onConfirm: () => void;
 };
 
-export function LearningPlanView({ plan, isSaved, onConfirm }: LearningPlanViewProps) {
+export function LearningPlanView({
+  plan,
+  isSaved,
+  isSaving,
+  onConfirm
+}: LearningPlanViewProps) {
   return (
     <article className="learning-plan-card">
       <header className="learning-plan-card-header">
@@ -62,9 +68,9 @@ export function LearningPlanView({ plan, isSaved, onConfirm }: LearningPlanViewP
           className={`learning-plan-confirm ${isSaved ? "is-saved" : ""}`}
           type="button"
           onClick={onConfirm}
-          disabled={isSaved}
+          disabled={isSaved || isSaving}
         >
-          {isSaved ? "已保存" : "确认"}
+          {isSaved ? "已保存" : isSaving ? "保存中" : "确认"}
         </button>
       </footer>
     </article>

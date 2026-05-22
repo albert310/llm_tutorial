@@ -1,12 +1,12 @@
 ﻿"use client";
 
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight, Send } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { LearningPlanResearchPreview } from "@/components/learning-plan-research-preview";
 import { LearningPlanView } from "@/components/learning-plan-view";
-import type { LearningPlan } from "@/lib/learning-plan/schema";
+import type { LearningPlan, SavedLearningPlan } from "@/lib/learning-plan/schema";
 
 type LearningIntakeOption = {
   id: string;
@@ -61,13 +61,6 @@ type PlanAssistantMessage = {
 };
 
 const FREE_ANSWER_OPTION_ID = "__free_answer__";
-const SAVED_LEARNING_PLAN_KEY = "llm_tutorial_saved_learning_plan";
-
-type SavedLearningPlanPayload = {
-  goal: string;
-  plan: LearningPlan;
-  savedAt: string;
-};
 
 function createId() {
   return crypto.randomUUID();
@@ -109,6 +102,7 @@ export default function Home() {
   const [isPlanAssistantSending, setIsPlanAssistantSending] = useState(false);
   const [planAssistantError, setPlanAssistantError] = useState("");
   const [isLearningPlanSaved, setIsLearningPlanSaved] = useState(false);
+  const [isLearningPlanSaving, setIsLearningPlanSaving] = useState(false);
   const planAssistantScrollRef = useRef<HTMLDivElement>(null);
   const canSendPlanAssistantMessage =
     Boolean(planAssistantInput.trim()) && !isPlanAssistantSending && learningPlan !== null;
@@ -118,25 +112,35 @@ export default function Home() {
   }, [planAssistantMessages, isPlanAssistantSending]);
 
   useEffect(() => {
-    const raw = window.localStorage.getItem(SAVED_LEARNING_PLAN_KEY);
-    if (!raw) {
-      return;
-    }
+    async function loadSavedLearningPlan() {
+      try {
+        const response = await fetch("/api/learning-plan/saved");
+        if (response.status === 404) {
+          return;
+        }
 
-    try {
-      const saved = JSON.parse(raw) as SavedLearningPlanPayload;
-      if (!saved.goal || !saved.plan) {
-        return;
+        if (!response.ok) {
+          throw new Error(`已保存学习计划读取失败：${response.status}`);
+        }
+
+        const payload = (await response.json()) as {
+          data?: SavedLearningPlan & { filePath: string };
+        };
+        if (!payload.data) {
+          throw new Error("已保存学习计划为空。");
+        }
+
+        setLearningGoal(payload.data.goal);
+        setLearningPlan(payload.data.plan);
+        setLearningPlanStatus("ready");
+        setIsLearningPlanSaved(true);
+        initializePlanAssistant();
+      } catch (error) {
+        console.error("[saved-learning-plan-load-error]", error);
       }
-
-      setLearningGoal(saved.goal);
-      setLearningPlan(saved.plan);
-      setLearningPlanStatus("ready");
-      setIsLearningPlanSaved(true);
-      initializePlanAssistant();
-    } catch (error) {
-      console.error("[saved-learning-plan-load-error]", error);
     }
+
+    void loadSavedLearningPlan();
   }, []);
 
   function resetPlanAssistant() {
@@ -169,6 +173,7 @@ export default function Home() {
     setLearningPlanStatus("answering");
     setLearningPlan(null);
     setIsLearningPlanSaved(false);
+    setIsLearningPlanSaving(false);
     resetPlanAssistant();
 
     try {
@@ -319,6 +324,7 @@ export default function Home() {
     setLearningPlanStatus("planning");
     setLearningPlan(null);
     setIsLearningPlanSaved(false);
+    setIsLearningPlanSaving(false);
     resetPlanAssistant();
 
     try {
@@ -413,6 +419,7 @@ export default function Home() {
       if (payload.data.updatedPlan) {
         setLearningPlan(payload.data.updatedPlan);
         setIsLearningPlanSaved(false);
+        setIsLearningPlanSaving(false);
       }
 
       setPlanAssistantMessages((current) =>
@@ -455,19 +462,43 @@ export default function Home() {
     }
   }
 
-  function confirmLearningPlan() {
+  async function confirmLearningPlan() {
     if (!learningPlan || !learningGoal.trim()) {
       return;
     }
 
-    const payload: SavedLearningPlanPayload = {
+    const payload: SavedLearningPlan = {
       goal: learningGoal.trim(),
       plan: learningPlan,
       savedAt: new Date().toISOString()
     };
 
-    window.localStorage.setItem(SAVED_LEARNING_PLAN_KEY, JSON.stringify(payload));
-    setIsLearningPlanSaved(true);
+    setIsLearningPlanSaving(true);
+    setPlanAssistantError("");
+
+    try {
+      const response = await fetch("/api/learning-plan/saved", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(payload)
+      });
+
+      if (!response.ok) {
+        const body = (await response.json().catch(() => null)) as
+          | { error?: { message?: string } }
+          | null;
+        throw new Error(body?.error?.message ?? `学习计划保存失败：${response.status}`);
+      }
+
+      setIsLearningPlanSaved(true);
+    } catch (error) {
+      console.error(error);
+      setPlanAssistantError(error instanceof Error ? error.message : "学习计划保存失败。");
+    } finally {
+      setIsLearningPlanSaving(false);
+    }
   }
 
   const showPlanWorkbench = learningPlanStatus === "ready" && learningPlan !== null;
@@ -495,7 +526,8 @@ export default function Home() {
               <LearningPlanView
                 plan={learningPlan}
                 isSaved={isLearningPlanSaved}
-                onConfirm={confirmLearningPlan}
+                isSaving={isLearningPlanSaving}
+                onConfirm={() => void confirmLearningPlan()}
               />
             </section>
 
@@ -550,7 +582,7 @@ export default function Home() {
                       title="发送"
                       aria-label="发送"
                     >
-                      <Send size={20} />
+                      <ArrowRight size={20} />
                     </button>
                   </div>
                 </form>

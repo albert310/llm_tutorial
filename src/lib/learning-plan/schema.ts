@@ -24,6 +24,14 @@ export const learningPlanSchema = z.object({
 
 export type LearningPlan = z.infer<typeof learningPlanSchema>;
 
+export const savedLearningPlanSchema = z.object({
+  goal: z.string().trim().min(1).max(500),
+  plan: learningPlanSchema,
+  savedAt: z.string().min(1)
+});
+
+export type SavedLearningPlan = z.infer<typeof savedLearningPlanSchema>;
+
 export const learningPlanAssistantActionSchema = z.enum([
   "reply",
   "update_learning_plan"
