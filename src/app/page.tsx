@@ -1,11 +1,17 @@
-﻿"use client";
+"use client";
 
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronLeft, ChevronRight } from "lucide-react";
+import { ArrowRight, ChevronLeft, ChevronRight, Plus, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { LearningPlanResearchPreview } from "@/components/learning-plan-research-preview";
+import { LearningPlanSidebarTree } from "@/components/learning-plan-sidebar-tree";
 import { LearningPlanView } from "@/components/learning-plan-view";
+import {
+  readStoredLearningPlans,
+  type StoredLearningPlan,
+  upsertStoredLearningPlan
+} from "@/lib/learning-plan/browser-storage";
 import type {
   LearningPlan,
   LearningPlanAssistantResult,
@@ -56,7 +62,7 @@ type LoggedLearningIntakeAnswer = {
       };
 };
 
-type LearningPlanStatus = "answering" | "planning" | "ready";
+type LearningPlanStatus = "answering" | "planning" | "opening" | "ready";
 
 type PlanAssistantMessage = {
   id: string;
@@ -64,9 +70,10 @@ type PlanAssistantMessage = {
   content: string;
 };
 
-type WorkspaceStage = "goal" | "intake" | "planning" | "workbench";
+type WorkspaceStage = "goal" | "intake" | "planning" | "opening" | "workbench";
 
 const FREE_ANSWER_OPTION_ID = "__free_answer__";
+const PLAN_OPENING_DURATION_MS = 1100;
 
 function createId() {
   return crypto.randomUUID();
@@ -186,6 +193,10 @@ function getWorkspaceStage({
     return "workbench";
   }
 
+  if (learningPlanStatus === "opening") {
+    return "opening";
+  }
+
   if (learningPlanStatus === "planning") {
     return "planning";
   }
@@ -211,50 +222,54 @@ export default function Home() {
     useState<LearningPlanStatus>("answering");
   const [learningPlan, setLearningPlan] = useState<LearningPlan | null>(null);
   const [isFunctionRailOpen, setIsFunctionRailOpen] = useState(true);
+  const [savedLearningPlans, setSavedLearningPlans] = useState<StoredLearningPlan[]>([]);
+  const [selectedSavedPlanId, setSelectedSavedPlanId] = useState<string | null>(null);
+  const [isPlanTreeRailOpen, setIsPlanTreeRailOpen] = useState(false);
   const [planAssistantMessages, setPlanAssistantMessages] = useState<PlanAssistantMessage[]>([]);
   const [planAssistantInput, setPlanAssistantInput] = useState("");
   const [isPlanAssistantSending, setIsPlanAssistantSending] = useState(false);
   const [planAssistantError, setPlanAssistantError] = useState("");
   const [isLearningPlanSaved, setIsLearningPlanSaved] = useState(false);
   const [isLearningPlanSaving, setIsLearningPlanSaving] = useState(false);
+
   const planAssistantScrollRef = useRef<HTMLDivElement>(null);
+  const openingTimerRef = useRef<number | null>(null);
+
   const canSendPlanAssistantMessage =
-    Boolean(planAssistantInput.trim()) && !isPlanAssistantSending && learningPlan !== null;
+    Boolean(planAssistantInput.trim()) &&
+    !isPlanAssistantSending &&
+    learningPlan !== null &&
+    learningPlanStatus === "ready";
+
+  const selectedStoredPlan =
+    savedLearningPlans.find((candidate) => candidate.id === selectedSavedPlanId) ?? null;
+  const sidebarPlan =
+    selectedSavedPlanId && learningPlan
+      ? {
+          id: selectedSavedPlanId,
+          goal: learningGoal.trim(),
+          plan: learningPlan,
+          savedAt: selectedStoredPlan?.savedAt ?? new Date().toISOString()
+        }
+      : selectedStoredPlan;
+  const showPlanTreeRail =
+    isFunctionRailOpen && isPlanTreeRailOpen && sidebarPlan !== null && sidebarPlan.plan.parts.length > 0;
 
   useEffect(() => {
     planAssistantScrollRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [planAssistantMessages, isPlanAssistantSending]);
 
-  useEffect(() => {
-    async function loadSavedLearningPlan() {
-      try {
-        const response = await fetch("/api/learning-plan/saved");
-        if (response.status === 404) {
-          return;
-        }
-
-        if (!response.ok) {
-          throw new Error(`已保存学习计划读取失败：${response.status}`);
-        }
-
-        const payload = (await response.json()) as {
-          data?: SavedLearningPlan & { filePath: string };
-        };
-        if (!payload.data) {
-          throw new Error("已保存学习计划为空。");
-        }
-
-        setLearningGoal(payload.data.goal);
-        setLearningPlan(payload.data.plan);
-        setLearningPlanStatus("ready");
-        setIsLearningPlanSaved(true);
-        initializePlanAssistant();
-      } catch (error) {
-        console.error("[saved-learning-plan-load-error]", error);
-      }
+  function clearOpeningTimer() {
+    if (openingTimerRef.current !== null) {
+      window.clearTimeout(openingTimerRef.current);
+      openingTimerRef.current = null;
     }
+  }
 
-    void loadSavedLearningPlan();
+  useEffect(() => {
+    return () => {
+      clearOpeningTimer();
+    };
   }, []);
 
   function resetPlanAssistant() {
@@ -271,6 +286,62 @@ export default function Home() {
     setIsPlanAssistantSending(false);
   }
 
+  function goToLearningGoalStage(goal = "") {
+    clearOpeningTimer();
+    setLearningGoal(goal);
+    setLearningGoalIntake(null);
+    setLearningIntakeAnswers({});
+    setMissingIntakeQuestionIds([]);
+    setIntakeAnswerError("");
+    setIsLearningGoalSubmitting(false);
+    setIsIntakeAnswersSubmitting(false);
+    setLearningPlanStatus("answering");
+    setLearningPlan(null);
+    setIsLearningPlanSaved(false);
+    setIsLearningPlanSaving(false);
+    setSelectedSavedPlanId(null);
+    setIsPlanTreeRailOpen(false);
+    resetPlanAssistant();
+  }
+
+  function openStoredLearningPlan(
+    savedPlan: StoredLearningPlan,
+    options: { showOpeningState: boolean }
+  ) {
+    clearOpeningTimer();
+    setLearningGoal(savedPlan.goal);
+    setLearningGoalIntake(null);
+    setLearningIntakeAnswers({});
+    setMissingIntakeQuestionIds([]);
+    setIntakeAnswerError("");
+    setIsLearningGoalSubmitting(false);
+    setIsIntakeAnswersSubmitting(false);
+    setLearningPlan(savedPlan.plan);
+    setIsLearningPlanSaved(true);
+    setIsLearningPlanSaving(false);
+    setSelectedSavedPlanId(savedPlan.id);
+    setIsPlanTreeRailOpen(true);
+    resetPlanAssistant();
+
+    if (options.showOpeningState) {
+      setLearningPlanStatus("opening");
+      openingTimerRef.current = window.setTimeout(() => {
+        setLearningPlanStatus("ready");
+        initializePlanAssistant();
+        openingTimerRef.current = null;
+      }, PLAN_OPENING_DURATION_MS);
+      return;
+    }
+
+    setLearningPlanStatus("ready");
+    initializePlanAssistant();
+  }
+
+  useEffect(() => {
+    const storedPlans = readStoredLearningPlans();
+    setSavedLearningPlans(storedPlans);
+  }, []);
+
   async function handleLearningGoalSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -279,6 +350,7 @@ export default function Home() {
       return;
     }
 
+    clearOpeningTimer();
     setIsLearningGoalSubmitting(true);
     setLearningGoalIntake(null);
     setLearningIntakeAnswers({});
@@ -288,6 +360,8 @@ export default function Home() {
     setLearningPlan(null);
     setIsLearningPlanSaved(false);
     setIsLearningPlanSaving(false);
+    setSelectedSavedPlanId(null);
+    setIsPlanTreeRailOpen(false);
     resetPlanAssistant();
 
     try {
@@ -433,12 +507,15 @@ export default function Home() {
   }
 
   async function startLearningPlan(goal: string, answers: LoggedLearningIntakeAnswer[]) {
+    clearOpeningTimer();
     setIsIntakeAnswersSubmitting(true);
     setIntakeAnswerError("");
     setLearningPlanStatus("planning");
     setLearningPlan(null);
     setIsLearningPlanSaved(false);
     setIsLearningPlanSaving(false);
+    setSelectedSavedPlanId(null);
+    setIsPlanTreeRailOpen(false);
     resetPlanAssistant();
 
     try {
@@ -606,7 +683,9 @@ export default function Home() {
       return;
     }
 
-    const payload: SavedLearningPlan = {
+    const savedPlanId = selectedSavedPlanId ?? createId();
+    const payload: SavedLearningPlan & { id: string } = {
+      id: savedPlanId,
       goal: learningGoal.trim(),
       plan: learningPlan,
       savedAt: new Date().toISOString()
@@ -616,22 +695,9 @@ export default function Home() {
     setPlanAssistantError("");
 
     try {
-      const response = await fetch("/api/learning-plan/saved", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(payload)
-      });
-
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as
-          | { error?: { message?: string } }
-          | null;
-        throw new Error(body?.error?.message ?? `学习计划保存失败：${response.status}`);
-      }
-
-      setIsLearningPlanSaved(true);
+      const nextPlans = upsertStoredLearningPlan(payload);
+      setSavedLearningPlans(nextPlans);
+      openStoredLearningPlan(payload, { showOpeningState: true });
     } catch (error) {
       console.error(error);
       setPlanAssistantError(error instanceof Error ? error.message : "学习计划保存失败。");
@@ -641,6 +707,8 @@ export default function Home() {
   }
 
   const showPlanWorkbench = learningPlanStatus === "ready" && learningPlan !== null;
+  const showResearchPreview =
+    learningPlanStatus === "planning" || learningPlanStatus === "opening";
   const workspaceStage = getWorkspaceStage({
     hasIntake: learningGoalIntake !== null,
     learningPlan,
@@ -652,21 +720,84 @@ export default function Home() {
       <div
         className={`chat-workspace stage-${workspaceStage} ${
           isFunctionRailOpen ? "" : "function-rail-closed"
-        }`}
+        } ${showPlanTreeRail ? "plan-tree-rail-open" : ""}`}
       >
-        <aside className="function-rail" aria-label="功能栏">
+        <aside className="function-rail" aria-label="学习计划侧边栏">
           <button
             className="function-rail-toggle"
             type="button"
             onClick={() => setIsFunctionRailOpen((current) => !current)}
-            title={isFunctionRailOpen ? "收起功能栏" : "展开功能栏"}
-            aria-label={isFunctionRailOpen ? "收起功能栏" : "展开功能栏"}
+            title={isFunctionRailOpen ? "收起侧边栏" : "展开侧边栏"}
+            aria-label={isFunctionRailOpen ? "收起侧边栏" : "展开侧边栏"}
             aria-expanded={isFunctionRailOpen}
           >
             {isFunctionRailOpen ? <ChevronLeft size={18} /> : <ChevronRight size={18} />}
           </button>
-          <div className="function-rail-body" />
+          <div className="function-rail-body">
+            <header className="function-rail-header">
+              <p>学习计划</p>
+              <h2>本地计划</h2>
+            </header>
+
+            <button
+              className="function-rail-create-button"
+              type="button"
+              onClick={() => goToLearningGoalStage()}
+            >
+              <Plus size={16} />
+              <span>新建学习计划</span>
+            </button>
+
+            <section className="function-rail-section" aria-label="学习计划列表">
+              {savedLearningPlans.length > 0 ? (
+                <ol className="saved-plan-list">
+                  {savedLearningPlans.map((savedPlan) => (
+                    <li key={savedPlan.id}>
+                      <button
+                        className={`saved-plan-button ${
+                          selectedSavedPlanId === savedPlan.id ? "is-active" : ""
+                        }`}
+                        type="button"
+                        onClick={() => openStoredLearningPlan(savedPlan, { showOpeningState: false })}
+                      >
+                        <span className="saved-plan-title">{savedPlan.plan.title}</span>
+                        <span className="saved-plan-goal">{savedPlan.goal}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <div className="function-rail-empty">
+                  <p>暂无学习计划</p>
+                </div>
+              )}
+            </section>
+          </div>
         </aside>
+
+        {showPlanTreeRail ? (
+          <aside className="plan-tree-rail" aria-label="学习计划树">
+            <header className="plan-tree-rail-header">
+              <div>
+                <p>学习计划树</p>
+                <h2>{sidebarPlan.plan.title}</h2>
+              </div>
+              <button
+                className="plan-tree-rail-close"
+                type="button"
+                onClick={() => setIsPlanTreeRailOpen(false)}
+                aria-label="关闭学习计划树"
+                title="关闭学习计划树"
+              >
+                <X size={16} />
+              </button>
+            </header>
+            <p className="plan-tree-rail-goal">{sidebarPlan.goal}</p>
+            <div className="plan-tree-rail-body">
+              <LearningPlanSidebarTree nodes={sidebarPlan.plan.parts} />
+            </div>
+          </aside>
+        ) : null}
 
         <section className="workspace-main" data-stage={workspaceStage}>
           {showPlanWorkbench ? (
@@ -744,12 +875,15 @@ export default function Home() {
                 </footer>
               </section>
             </section>
-          ) : learningGoalIntake && learningPlanStatus !== "answering" ? (
+          ) : showResearchPreview ? (
             <section
               className="learning-plan-stage stage-panel stage-panel-planning is-planning"
-              aria-label="学习计划"
+              aria-label={learningPlanStatus === "opening" ? "打开学习计划" : "学习计划生成中"}
             >
-              {learningPlanStatus === "planning" ? <LearningPlanResearchPreview /> : null}
+              <LearningPlanResearchPreview
+                ariaLabel={learningPlanStatus === "opening" ? "正在打开学习计划" : "正在规划学习计划"}
+                title={learningPlanStatus === "opening" ? "正在打开学习计划" : "正在生成学习计划"}
+              />
             </section>
           ) : (
             <section

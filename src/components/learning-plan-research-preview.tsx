@@ -16,11 +16,19 @@ type ResearchLine = {
   isEntering: boolean;
 };
 
+type LearningPlanResearchPreviewProps = {
+  ariaLabel?: string;
+  title?: string;
+};
+
 function getRandomParagraphLineCount() {
   return 3 + Math.floor(Math.random() * 5);
 }
 
-export function LearningPlanResearchPreview() {
+export function LearningPlanResearchPreview({
+  ariaLabel = "正在规划学习计划",
+  title = "正在生成学习计划"
+}: LearningPlanResearchPreviewProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const measureRef = useRef<HTMLDivElement>(null);
   const nextLineIdRef = useRef(0);
@@ -196,10 +204,10 @@ export function LearningPlanResearchPreview() {
   }
 
   return (
-    <div className="learning-plan-research" aria-label="正在规划学习计划" role="status">
+    <div className="learning-plan-research" aria-label={ariaLabel} role="status">
       <div className="learning-plan-research-card" aria-hidden="true">
         <div className="learning-plan-research-label">
-          <span>正在生成学习计划</span>
+          <span>{title}</span>
           <span className="learning-plan-thinking-dots">
             <i />
             <i />
