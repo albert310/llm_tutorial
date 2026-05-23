@@ -532,6 +532,14 @@ export default function Home() {
       };
 
       await consumePlanAssistantStream(response.body, (event, data) => {
+        if (event === "plan.update") {
+          const payload = JSON.parse(data) as { plan: LearningPlan };
+          setLearningPlan(payload.plan);
+          setIsLearningPlanSaved(false);
+          setIsLearningPlanSaving(false);
+          return;
+        }
+
         if (event === "message.delta") {
           const payload = JSON.parse(data) as { delta: string; snapshot: string };
           setPlanAssistantMessages((current) =>

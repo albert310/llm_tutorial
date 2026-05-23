@@ -149,6 +149,35 @@ function createSseEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function chunkAssistantMessage(message: string): string[] {
+  const chunks: string[] = [];
+  let current = "";
+
+  for (const character of message) {
+    current += character;
+
+    const shouldFlushForPunctuation = /[，。！？；：,.!?;:\n]/.test(character);
+    const shouldFlushForLength = current.length >= 22;
+
+    if (shouldFlushForPunctuation || shouldFlushForLength) {
+      chunks.push(current);
+      current = "";
+    }
+  }
+
+  if (current) {
+    chunks.push(current);
+  }
+
+  return chunks.length > 0 ? chunks : [message];
+}
+
 export const quizSchema = z.object({
   title: z.string(),
   questions: z.array(
@@ -588,29 +617,33 @@ export async function chatWithLearningPlan(
 
 function buildStreamingLearningPlanAssistantMessages(request: LearningPlanAssistantRequest) {
   const history = request.messages
-    .map((message) => `${message.role}: ${message.content}`)
+    .map((message) => `${message.role === "assistant" ? "助手" : "用户"}：${message.content}`)
     .join("\n");
 
   return [
     {
       role: "system" as const,
       content: [
-        "You are the assistant inside a learning plan workspace.",
-        "Return only valid JSON that matches this shape exactly:",
-        '{ "action": "reply" | "update_learning_plan", "message": string, "updatedPlan": LearningPlan | null }',
-        "Use Simplified Chinese for all user-facing text.",
-        'Choose `action="reply"` when the user is asking questions, discussing the plan, or requesting explanation only. In that case, `updatedPlan` must be null.',
-        'Choose `action="update_learning_plan"` only when the user explicitly wants the plan changed, reordered, expanded, compressed, replaced, or rewritten. In that case, `updatedPlan` must be a complete valid learning plan.',
-        "When updating the plan, preserve unaffected structure and existing ids whenever possible.",
-        "Do not return markdown. Do not add any text outside the JSON object."
+        "你是学习计划工作台里的计划助手。",
+        "你必须只返回一个合法 JSON 对象，不要输出 markdown，不要输出解释性前缀，不要输出 JSON 之外的任何文字。",
+        '返回结构固定为：{"action":"reply"|"update_learning_plan","message":string,"updatedPlan":LearningPlan|null}。',
+        "所有用户可见文本都使用简体中文。",
+        "如果用户是在提问、讨论、要求解释、比较方案、征求建议，而不是要求你直接改计划，就返回 action=reply，此时 updatedPlan 必须为 null。",
+        "如果用户明确要求修改、重排、细化、压缩、扩展、替换、重写当前学习计划，或者要求你直接把计划改成某种形式，就返回 action=update_learning_plan。",
+        "当 action=update_learning_plan 时，updatedPlan 必须是一份完整、合法、可直接渲染的新学习计划，而不是局部 patch。",
+        "修改计划时，优先保留未受影响部分的结构和已有 id；只有在确实需要时才新增、删除或重排节点。",
+        "LearningPlan 的结构要求是：title: string；summary: string；parts: LearningPlanNode[]。",
+        "LearningPlanNode 的结构要求是：id: string；title: string；learningGoal: string；children: LearningPlanNode[]。",
+        "parts 和 children 中的每个节点都必须完整包含上述四个字段。",
+        "如果你选择 update_learning_plan，message 只需简洁说明你做了什么，真正更新后的完整计划放到 updatedPlan。"
       ].join("\n")
     },
     {
       role: "user" as const,
       content: [
-        `Learning goal:\n${request.goal}`,
-        `Current learning plan (JSON):\n${JSON.stringify(request.plan, null, 2)}`,
-        `Conversation history:\n${history}`
+        `学习目标：\n${request.goal}`,
+        `当前学习计划（JSON）：\n${JSON.stringify(request.plan, null, 2)}`,
+        `对话历史：\n${history}`
       ].join("\n\n")
     }
   ];
@@ -619,44 +652,38 @@ function buildStreamingLearningPlanAssistantMessages(request: LearningPlanAssist
 export async function streamChatWithLearningPlan(
   request: LearningPlanAssistantRequest
 ): Promise<ReadableStream<Uint8Array>> {
-  const stream = await getOpenAIClient().chat.completions.create({
-    model: "gpt-5.4",
-    reasoning_effort: "medium",
-    response_format: learningPlanAssistantResponseFormat,
-    messages: buildStreamingLearningPlanAssistantMessages(request),
-    stream: true
-  });
-
+  const result = await chatWithLearningPlan(request);
   const encoder = new TextEncoder();
-  const messageExtractor = new StreamedJsonStringFieldExtractor("message");
+  const messageChunks = chunkAssistantMessage(result.message);
 
   return new ReadableStream({
     async start(controller) {
-      let rawContent = "";
-
       const sendEvent = (event: string, data: unknown) => {
         controller.enqueue(encoder.encode(createSseEvent(event, data)));
       };
 
       try {
-        for await (const chunk of stream) {
-          const delta = chunk.choices[0]?.delta?.content ?? "";
-          if (!delta) {
-            continue;
-          }
+        if (result.updatedPlan) {
+          sendEvent("plan.update", {
+            plan: result.updatedPlan
+          });
+          await delay(120);
+        }
 
-          rawContent += delta;
-          const messageUpdate = messageExtractor.push(delta);
+        let snapshot = "";
 
-          if (messageUpdate.delta) {
-            sendEvent("message.delta", {
-              delta: messageUpdate.delta,
-              snapshot: messageUpdate.snapshot
-            });
+        for (const [index, delta] of messageChunks.entries()) {
+          snapshot += delta;
+          sendEvent("message.delta", {
+            delta,
+            snapshot
+          });
+
+          if (index < messageChunks.length - 1) {
+            await delay(delta.length > 12 ? 80 : 110);
           }
         }
 
-        const result = parseJsonFromContent(rawContent, learningPlanAssistantResultSchema);
         sendEvent("result", result);
         controller.close();
       } catch (error) {
