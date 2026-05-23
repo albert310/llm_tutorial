@@ -1,13 +1,19 @@
-import { jsonError, jsonOk } from "@/lib/api/json";
-import { chatWithLearningPlan } from "@/lib/llm/structured";
+import { jsonError } from "@/lib/api/json";
+import { streamChatWithLearningPlan } from "@/lib/llm/structured";
 import { learningPlanAssistantRequestSchema } from "@/lib/llm/types";
 
 export async function POST(request: Request) {
   try {
     const body = learningPlanAssistantRequestSchema.parse(await request.json());
-    const result = await chatWithLearningPlan(body);
+    const stream = await streamChatWithLearningPlan(body);
 
-    return jsonOk(result);
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive"
+      }
+    });
   } catch (error) {
     return jsonError(error);
   }

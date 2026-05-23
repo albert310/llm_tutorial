@@ -22,12 +22,12 @@ function LearningPlanTreeNode({ node }: { node: LearningPlanNode }) {
           </span>
           <h3>{node.title}</h3>
         </button>
-        {isExpanded ? (
+        <div className={`learning-plan-node-body ${isExpanded ? "is-expanded" : ""}`}>
           <div className="learning-plan-node-content">
             <p>{node.learningGoal}</p>
             {hasChildren ? <LearningPlanTree nodes={node.children} /> : null}
           </div>
-        ) : null}
+        </div>
       </div>
     </li>
   );

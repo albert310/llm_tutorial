@@ -6,7 +6,11 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { LearningPlanResearchPreview } from "@/components/learning-plan-research-preview";
 import { LearningPlanView } from "@/components/learning-plan-view";
-import type { LearningPlan, SavedLearningPlan } from "@/lib/learning-plan/schema";
+import type {
+  LearningPlan,
+  LearningPlanAssistantResult,
+  SavedLearningPlan
+} from "@/lib/learning-plan/schema";
 
 type LearningIntakeOption = {
   id: string;
@@ -60,6 +64,8 @@ type PlanAssistantMessage = {
   content: string;
 };
 
+type WorkspaceStage = "goal" | "intake" | "planning" | "workbench";
+
 const FREE_ANSWER_OPTION_ID = "__free_answer__";
 
 function createId() {
@@ -81,6 +87,114 @@ function MessageContent({ message }: { message: PlanAssistantMessage }) {
   }
 
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>;
+}
+
+function updateAssistantMessageContent(
+  messages: PlanAssistantMessage[],
+  assistantId: string,
+  content: string
+) {
+  return messages.map((message) =>
+    message.id === assistantId
+      ? {
+          ...message,
+          content
+        }
+      : message
+  );
+}
+
+function parseSseEventBlock(block: string): { data: string; event: string } | null {
+  const lines = block.split("\n");
+  let event = "message";
+  const dataParts: string[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line || line.startsWith(":")) {
+      continue;
+    }
+
+    if (line.startsWith("event:")) {
+      event = line.slice("event:".length).trim();
+      continue;
+    }
+
+    if (line.startsWith("data:")) {
+      dataParts.push(line.slice("data:".length).trim());
+    }
+  }
+
+  if (dataParts.length === 0) {
+    return null;
+  }
+
+  return {
+    event,
+    data: dataParts.join("\n")
+  };
+}
+
+async function consumePlanAssistantStream(
+  stream: ReadableStream<Uint8Array>,
+  onEvent: (event: string, data: string) => void
+) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, "\n");
+
+    let separatorIndex = buffer.indexOf("\n\n");
+    while (separatorIndex >= 0) {
+      const block = buffer.slice(0, separatorIndex);
+      buffer = buffer.slice(separatorIndex + 2);
+
+      const parsed = parseSseEventBlock(block);
+      if (parsed) {
+        onEvent(parsed.event, parsed.data);
+      }
+
+      separatorIndex = buffer.indexOf("\n\n");
+    }
+
+    if (done) {
+      break;
+    }
+  }
+
+  if (buffer.trim()) {
+    const parsed = parseSseEventBlock(buffer);
+    if (parsed) {
+      onEvent(parsed.event, parsed.data);
+    }
+  }
+}
+
+function getWorkspaceStage({
+  hasIntake,
+  learningPlan,
+  learningPlanStatus
+}: {
+  hasIntake: boolean;
+  learningPlan: LearningPlan | null;
+  learningPlanStatus: LearningPlanStatus;
+}): WorkspaceStage {
+  if (learningPlanStatus === "ready" && learningPlan !== null) {
+    return "workbench";
+  }
+
+  if (learningPlanStatus === "planning") {
+    return "planning";
+  }
+
+  if (hasIntake) {
+    return "intake";
+  }
+
+  return "goal";
 }
 
 export default function Home() {
@@ -405,45 +519,62 @@ export default function Home() {
         throw new Error(payload?.error?.message ?? `计划助手请求失败：${response.status}`);
       }
 
-      const payload = (await response.json()) as {
-        data?: {
-          action: "reply" | "update_learning_plan";
-          message: string;
-          updatedPlan: LearningPlan | null;
-        };
+      if (!response.body) {
+        throw new Error("计划助手流不可用。");
+      }
+
+      const streamState: {
+        errorMessage: string;
+        finalResult: LearningPlanAssistantResult | null;
+      } = {
+        errorMessage: "",
+        finalResult: null
       };
-      if (!payload.data) {
+
+      await consumePlanAssistantStream(response.body, (event, data) => {
+        if (event === "message.delta") {
+          const payload = JSON.parse(data) as { delta: string; snapshot: string };
+          setPlanAssistantMessages((current) =>
+            updateAssistantMessageContent(current, assistantId, payload.snapshot)
+          );
+          return;
+        }
+
+        if (event === "result") {
+          streamState.finalResult = JSON.parse(data) as LearningPlanAssistantResult;
+          return;
+        }
+
+        if (event === "error") {
+          const payload = JSON.parse(data) as { message?: string };
+          streamState.errorMessage = payload.message ?? "计划助手请求失败。";
+        }
+      });
+
+      if (streamState.errorMessage) {
+        throw new Error(streamState.errorMessage);
+      }
+
+      if (!streamState.finalResult) {
         throw new Error("计划助手返回为空。");
       }
 
-      if (payload.data.updatedPlan) {
-        setLearningPlan(payload.data.updatedPlan);
+      const resolvedResult = streamState.finalResult;
+
+      if (resolvedResult.updatedPlan) {
+        setLearningPlan(resolvedResult.updatedPlan);
         setIsLearningPlanSaved(false);
         setIsLearningPlanSaving(false);
       }
 
       setPlanAssistantMessages((current) =>
-        current.map((message) =>
-          message.id === assistantId
-            ? {
-                ...message,
-                content: payload.data?.message ?? ""
-              }
-            : message
-        )
+        updateAssistantMessageContent(current, assistantId, resolvedResult.message)
       );
     } catch (error) {
       console.error(error);
       setPlanAssistantError(error instanceof Error ? error.message : "计划助手请求失败。");
       setPlanAssistantMessages((current) =>
-        current.map((message) =>
-          message.id === assistantId
-            ? {
-                ...message,
-                content: "这次处理没有成功，请稍后重试。"
-              }
-            : message
-        )
+        updateAssistantMessageContent(current, assistantId, "这次处理没有成功，请稍后重试。")
       );
     } finally {
       setIsPlanAssistantSending(false);
@@ -502,10 +633,19 @@ export default function Home() {
   }
 
   const showPlanWorkbench = learningPlanStatus === "ready" && learningPlan !== null;
+  const workspaceStage = getWorkspaceStage({
+    hasIntake: learningGoalIntake !== null,
+    learningPlan,
+    learningPlanStatus
+  });
 
   return (
     <main className="chat-page">
-      <div className={`chat-workspace ${isFunctionRailOpen ? "" : "function-rail-closed"}`}>
+      <div
+        className={`chat-workspace stage-${workspaceStage} ${
+          isFunctionRailOpen ? "" : "function-rail-closed"
+        }`}
+      >
         <aside className="function-rail" aria-label="功能栏">
           <button
             className="function-rail-toggle"
@@ -520,195 +660,204 @@ export default function Home() {
           <div className="function-rail-body" />
         </aside>
 
-        {showPlanWorkbench ? (
-          <section className="learning-plan-workbench">
-            <section className="learning-plan-stage" aria-label="学习计划">
-              <LearningPlanView
-                plan={learningPlan}
-                isSaved={isLearningPlanSaved}
-                isSaving={isLearningPlanSaving}
-                onConfirm={() => void confirmLearningPlan()}
-              />
-            </section>
+        <section className="workspace-main" data-stage={workspaceStage}>
+          {showPlanWorkbench ? (
+            <section
+              className="learning-plan-workbench stage-panel stage-panel-workbench"
+              aria-label="学习计划工作区"
+            >
+              <section className="learning-plan-stage" aria-label="学习计划">
+                <LearningPlanView
+                  plan={learningPlan}
+                  isSaved={isLearningPlanSaved}
+                  isSaving={isLearningPlanSaving}
+                  onConfirm={() => void confirmLearningPlan()}
+                />
+              </section>
 
-            <section className="plan-assistant-shell" aria-label="计划助手对话">
-              <header className="plan-assistant-header">
-                <div>
-                  <h2>计划助手</h2>
-                  <p>可以继续讨论，也可以直接要求修改学习计划。</p>
+              <section className="plan-assistant-shell" aria-label="计划助手对话">
+                <header className="plan-assistant-header">
+                  <div>
+                    <h2>计划助手</h2>
+                    <p>可以继续讨论，也可以直接要求修改学习计划。</p>
+                  </div>
+                </header>
+
+                <div className="messages" aria-live="polite">
+                  <div className="message-stack">
+                    {planAssistantMessages.map((message) => (
+                      <article className={`message ${message.role}`} key={message.id}>
+                        <div className="bubble">
+                          {message.content ? (
+                            <MessageContent message={message} />
+                          ) : (
+                            <span className="thinking">
+                              正在处理
+                              <span className="thinking-dots" aria-hidden="true">
+                                <i />
+                                <i />
+                                <i />
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                    <div ref={planAssistantScrollRef} />
+                  </div>
                 </div>
-              </header>
 
-              <div className="messages" aria-live="polite">
-                <div className="message-stack">
-                  {planAssistantMessages.map((message) => (
-                    <article className={`message ${message.role}`} key={message.id}>
-                      <div className="bubble">
-                        {message.content ? (
-                          <MessageContent message={message} />
-                        ) : (
-                          <span className="thinking">
-                            正在处理
-                            <span className="thinking-dots" aria-hidden="true">
+                <footer className="composer-wrap">
+                  <form className="composer" onSubmit={handlePlanAssistantSubmit}>
+                    <div className="plan-assistant-composer-row">
+                      <textarea
+                        className="composer-field"
+                        value={planAssistantInput}
+                        rows={1}
+                        placeholder="问这个计划为什么这样安排，或直接说要怎么改"
+                        onChange={(event) => setPlanAssistantInput(event.target.value)}
+                        onKeyDown={handlePlanAssistantKeyDown}
+                        disabled={isPlanAssistantSending}
+                      />
+                      <button
+                        className="send-button"
+                        type="submit"
+                        disabled={!canSendPlanAssistantMessage}
+                        title="发送"
+                        aria-label="发送"
+                      >
+                        <ArrowRight size={20} />
+                      </button>
+                    </div>
+                  </form>
+                  {planAssistantError ? (
+                    <div className="composer-meta error-text">{planAssistantError}</div>
+                  ) : null}
+                </footer>
+              </section>
+            </section>
+          ) : learningGoalIntake && learningPlanStatus !== "answering" ? (
+            <section
+              className="learning-plan-stage stage-panel stage-panel-planning is-planning"
+              aria-label="学习计划"
+            >
+              {learningPlanStatus === "planning" ? <LearningPlanResearchPreview /> : null}
+            </section>
+          ) : (
+            <section
+              className={`learning-goal-stage stage-panel ${
+                learningGoalIntake ? "stage-panel-intake" : "stage-panel-goal"
+              }`}
+              aria-label="学习目标"
+              key={workspaceStage}
+            >
+              <div className="learning-goal-dialog">
+                {!learningGoalIntake ? (
+                  <>
+                    <h1>你想学习什么？</h1>
+                    <form className="learning-goal-form" onSubmit={handleLearningGoalSubmit}>
+                      <div
+                        className={`learning-goal-row ${
+                          isLearningGoalSubmitting ? "is-thinking" : ""
+                        }`}
+                      >
+                        <input
+                          className="learning-goal-field"
+                          value={learningGoal}
+                          onChange={(event) => setLearningGoal(event.target.value)}
+                          placeholder="描述你的学习目标"
+                          aria-label="学习目标"
+                          disabled={isLearningGoalSubmitting}
+                          autoFocus
+                        />
+                        <button
+                          className="learning-goal-submit"
+                          type="submit"
+                          title="继续"
+                          aria-label="继续"
+                          disabled={!learningGoal.trim() || isLearningGoalSubmitting}
+                        >
+                          {isLearningGoalSubmitting ? (
+                            <span className="learning-goal-thinking-dots" aria-hidden="true">
                               <i />
                               <i />
                               <i />
                             </span>
-                          </span>
-                        )}
+                          ) : (
+                            <ArrowRight size={20} />
+                          )}
+                        </button>
                       </div>
-                    </article>
-                  ))}
-                  <div ref={planAssistantScrollRef} />
-                </div>
-              </div>
-
-              <footer className="composer-wrap">
-                <form className="composer" onSubmit={handlePlanAssistantSubmit}>
-                  <div className="plan-assistant-composer-row">
-                    <textarea
-                      className="composer-field"
-                      value={planAssistantInput}
-                      rows={1}
-                      placeholder="问这个计划为什么这样安排，或直接说要怎么改"
-                      onChange={(event) => setPlanAssistantInput(event.target.value)}
-                      onKeyDown={handlePlanAssistantKeyDown}
-                      disabled={isPlanAssistantSending}
-                    />
-                    <button
-                      className="send-button"
-                      type="submit"
-                      disabled={!canSendPlanAssistantMessage}
-                      title="发送"
-                      aria-label="发送"
-                    >
-                      <ArrowRight size={20} />
-                    </button>
-                  </div>
-                </form>
-                {planAssistantError ? (
-                  <div className="composer-meta error-text">{planAssistantError}</div>
-                ) : null}
-              </footer>
-            </section>
-          </section>
-        ) : learningGoalIntake && learningPlanStatus !== "answering" ? (
-          <section
-            className={`learning-plan-stage ${
-              learningPlanStatus === "planning" ? "is-planning" : ""
-            }`}
-            aria-label="学习计划"
-          >
-            {learningPlanStatus === "planning" ? <LearningPlanResearchPreview /> : null}
-          </section>
-        ) : (
-          <section className="learning-goal-stage" aria-label="学习目标">
-            <div className="learning-goal-dialog">
-              {!learningGoalIntake ? (
-                <>
-                  <h1>你想学习什么？</h1>
-                  <form className="learning-goal-form" onSubmit={handleLearningGoalSubmit}>
-                    <div
-                      className={`learning-goal-row ${
-                        isLearningGoalSubmitting ? "is-thinking" : ""
-                      }`}
-                    >
-                      <input
-                        className="learning-goal-field"
-                        value={learningGoal}
-                        onChange={(event) => setLearningGoal(event.target.value)}
-                        placeholder="描述你的学习目标"
-                        aria-label="学习目标"
-                        disabled={isLearningGoalSubmitting}
-                        autoFocus
-                      />
-                      <button
-                        className="learning-goal-submit"
-                        type="submit"
-                        title="继续"
-                        aria-label="继续"
-                        disabled={!learningGoal.trim() || isLearningGoalSubmitting}
-                      >
-                        {isLearningGoalSubmitting ? (
-                          <span className="learning-goal-thinking-dots" aria-hidden="true">
-                            <i />
-                            <i />
-                            <i />
-                          </span>
-                        ) : (
-                          <ArrowRight size={20} />
-                        )}
-                      </button>
-                    </div>
-                  </form>
-                  {intakeAnswerError ? (
-                    <p className="learning-goal-inline-error">{intakeAnswerError}</p>
-                  ) : null}
-                </>
-              ) : learningPlanStatus === "answering" ? (
-                <section className="learning-intake-panel" aria-label="学习需求选择题">
-                  {intakeQuestions.map((question, index) => {
-                    const answer = learningIntakeAnswers[question.id];
-
-                    return (
-                      <fieldset
-                        className={`learning-intake-question ${
-                          missingIntakeQuestionIds.includes(question.id) ? "is-missing" : ""
-                        }`}
-                        key={question.id}
-                      >
-                        <legend>
-                          <span>{index + 1}</span>
-                          {question.question}
-                        </legend>
-                        <div className="learning-intake-options">
-                          {question.options.map((option) => (
-                            <label className="learning-intake-option" key={option.id}>
-                              <input
-                                type="radio"
-                                name={question.id}
-                                checked={answer?.optionId === option.id}
-                                onChange={() => selectIntakeOption(question.id, option.id)}
-                              />
-                              <span>{option.label}</span>
-                            </label>
-                          ))}
-                          <input
-                            className={`learning-intake-free-answer ${
-                              answer?.optionId === FREE_ANSWER_OPTION_ID ? "is-selected" : ""
-                            }`}
-                            value={
-                              answer?.optionId === FREE_ANSWER_OPTION_ID ? answer.freeAnswer : ""
-                            }
-                            onFocus={() => selectIntakeOption(question.id, FREE_ANSWER_OPTION_ID)}
-                            onChange={(event) =>
-                              updateFreeIntakeAnswer(question.id, event.target.value)
-                            }
-                            placeholder="其他"
-                            aria-label={`${question.label}其他回答`}
-                          />
-                        </div>
-                      </fieldset>
-                    );
-                  })}
-                  <footer className="learning-intake-actions">
+                    </form>
                     {intakeAnswerError ? (
-                      <p className="learning-intake-error">{intakeAnswerError}</p>
+                      <p className="learning-goal-inline-error">{intakeAnswerError}</p>
                     ) : null}
-                    <button
-                      className="learning-intake-confirm"
-                      type="button"
-                      onClick={() => void confirmIntakeAnswers()}
-                      disabled={isIntakeAnswersSubmitting}
-                    >
-                      确认
-                    </button>
-                  </footer>
-                </section>
-              ) : null}
-            </div>
-          </section>
-        )}
+                  </>
+                ) : learningPlanStatus === "answering" ? (
+                  <section className="learning-intake-panel" aria-label="学习需求选择题">
+                    {intakeQuestions.map((question, index) => {
+                      const answer = learningIntakeAnswers[question.id];
+
+                      return (
+                        <fieldset
+                          className={`learning-intake-question ${
+                            missingIntakeQuestionIds.includes(question.id) ? "is-missing" : ""
+                          }`}
+                          key={question.id}
+                        >
+                          <legend>
+                            <span>{index + 1}</span>
+                            {question.question}
+                          </legend>
+                          <div className="learning-intake-options">
+                            {question.options.map((option) => (
+                              <label className="learning-intake-option" key={option.id}>
+                                <input
+                                  type="radio"
+                                  name={question.id}
+                                  checked={answer?.optionId === option.id}
+                                  onChange={() => selectIntakeOption(question.id, option.id)}
+                                />
+                                <span>{option.label}</span>
+                              </label>
+                            ))}
+                            <input
+                              className={`learning-intake-free-answer ${
+                                answer?.optionId === FREE_ANSWER_OPTION_ID ? "is-selected" : ""
+                              }`}
+                              value={
+                                answer?.optionId === FREE_ANSWER_OPTION_ID ? answer.freeAnswer : ""
+                              }
+                              onFocus={() => selectIntakeOption(question.id, FREE_ANSWER_OPTION_ID)}
+                              onChange={(event) =>
+                                updateFreeIntakeAnswer(question.id, event.target.value)
+                              }
+                              placeholder="其他"
+                              aria-label={`${question.label}其他回答`}
+                            />
+                          </div>
+                        </fieldset>
+                      );
+                    })}
+                    <footer className="learning-intake-actions">
+                      {intakeAnswerError ? (
+                        <p className="learning-intake-error">{intakeAnswerError}</p>
+                      ) : null}
+                      <button
+                        className="learning-intake-confirm"
+                        type="button"
+                        onClick={() => void confirmIntakeAnswers()}
+                        disabled={isIntakeAnswersSubmitting}
+                      >
+                        确认
+                      </button>
+                    </footer>
+                  </section>
+                ) : null}
+              </div>
+            </section>
+          )}
+        </section>
       </div>
     </main>
   );

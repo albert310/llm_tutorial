@@ -15,6 +15,140 @@ import type {
   QuizGenerateRequest
 } from "./types";
 
+type StreamedJsonStringFieldUpdate = {
+  delta: string;
+  isComplete: boolean;
+  snapshot: string;
+};
+
+export class StreamedJsonStringFieldExtractor {
+  private readonly fieldName: string;
+  private readonly fieldPattern: RegExp;
+  private hasStarted = false;
+  private isComplete = false;
+  private isEscaped = false;
+  private pendingUnicodeDigits = 0;
+  private pendingUnicodeValue = "";
+  private searchBuffer = "";
+  private snapshot = "";
+
+  constructor(fieldName: string) {
+    this.fieldName = fieldName;
+    this.fieldPattern = new RegExp(`"${fieldName}"\\s*:\\s*"`);
+  }
+
+  push(chunk: string): StreamedJsonStringFieldUpdate {
+    if (this.isComplete || !chunk) {
+      return {
+        delta: "",
+        isComplete: this.isComplete,
+        snapshot: this.snapshot
+      };
+    }
+
+    let nextChunk = chunk;
+    if (!this.hasStarted) {
+      this.searchBuffer += chunk;
+      const match = this.fieldPattern.exec(this.searchBuffer);
+
+      if (!match) {
+        this.searchBuffer = this.searchBuffer.slice(Math.max(0, this.searchBuffer.length - 64));
+        return {
+          delta: "",
+          isComplete: false,
+          snapshot: this.snapshot
+        };
+      }
+
+      this.hasStarted = true;
+      nextChunk = this.searchBuffer.slice(match.index + match[0].length);
+      this.searchBuffer = "";
+    }
+
+    let delta = "";
+
+    for (const character of nextChunk) {
+      if (this.pendingUnicodeDigits > 0) {
+        this.pendingUnicodeValue += character;
+        this.pendingUnicodeDigits -= 1;
+
+        if (this.pendingUnicodeDigits === 0) {
+          const decoded = String.fromCharCode(parseInt(this.pendingUnicodeValue, 16));
+          delta += decoded;
+          this.snapshot += decoded;
+          this.pendingUnicodeValue = "";
+        }
+        continue;
+      }
+
+      if (this.isEscaped) {
+        this.isEscaped = false;
+
+        switch (character) {
+          case '"':
+          case "\\":
+          case "/":
+            delta += character;
+            this.snapshot += character;
+            break;
+          case "b":
+            delta += "\b";
+            this.snapshot += "\b";
+            break;
+          case "f":
+            delta += "\f";
+            this.snapshot += "\f";
+            break;
+          case "n":
+            delta += "\n";
+            this.snapshot += "\n";
+            break;
+          case "r":
+            delta += "\r";
+            this.snapshot += "\r";
+            break;
+          case "t":
+            delta += "\t";
+            this.snapshot += "\t";
+            break;
+          case "u":
+            this.pendingUnicodeDigits = 4;
+            this.pendingUnicodeValue = "";
+            break;
+          default:
+            throw new Error(
+              `Invalid JSON escape sequence in streamed field "${this.fieldName}".`
+            );
+        }
+        continue;
+      }
+
+      if (character === "\\") {
+        this.isEscaped = true;
+        continue;
+      }
+
+      if (character === '"') {
+        this.isComplete = true;
+        break;
+      }
+
+      delta += character;
+      this.snapshot += character;
+    }
+
+    return {
+      delta,
+      isComplete: this.isComplete,
+      snapshot: this.snapshot
+    };
+  }
+}
+
+function createSseEvent(event: string, data: unknown): string {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
 export const quizSchema = z.object({
   title: z.string(),
   questions: z.array(
@@ -450,6 +584,90 @@ export async function chatWithLearningPlan(
   throw lastError instanceof Error
     ? lastError
     : new Error("Learning plan assistant did not return valid JSON.");
+}
+
+function buildStreamingLearningPlanAssistantMessages(request: LearningPlanAssistantRequest) {
+  const history = request.messages
+    .map((message) => `${message.role}: ${message.content}`)
+    .join("\n");
+
+  return [
+    {
+      role: "system" as const,
+      content: [
+        "You are the assistant inside a learning plan workspace.",
+        "Return only valid JSON that matches this shape exactly:",
+        '{ "action": "reply" | "update_learning_plan", "message": string, "updatedPlan": LearningPlan | null }',
+        "Use Simplified Chinese for all user-facing text.",
+        'Choose `action="reply"` when the user is asking questions, discussing the plan, or requesting explanation only. In that case, `updatedPlan` must be null.',
+        'Choose `action="update_learning_plan"` only when the user explicitly wants the plan changed, reordered, expanded, compressed, replaced, or rewritten. In that case, `updatedPlan` must be a complete valid learning plan.',
+        "When updating the plan, preserve unaffected structure and existing ids whenever possible.",
+        "Do not return markdown. Do not add any text outside the JSON object."
+      ].join("\n")
+    },
+    {
+      role: "user" as const,
+      content: [
+        `Learning goal:\n${request.goal}`,
+        `Current learning plan (JSON):\n${JSON.stringify(request.plan, null, 2)}`,
+        `Conversation history:\n${history}`
+      ].join("\n\n")
+    }
+  ];
+}
+
+export async function streamChatWithLearningPlan(
+  request: LearningPlanAssistantRequest
+): Promise<ReadableStream<Uint8Array>> {
+  const stream = await getOpenAIClient().chat.completions.create({
+    model: "gpt-5.4",
+    reasoning_effort: "medium",
+    response_format: learningPlanAssistantResponseFormat,
+    messages: buildStreamingLearningPlanAssistantMessages(request),
+    stream: true
+  });
+
+  const encoder = new TextEncoder();
+  const messageExtractor = new StreamedJsonStringFieldExtractor("message");
+
+  return new ReadableStream({
+    async start(controller) {
+      let rawContent = "";
+
+      const sendEvent = (event: string, data: unknown) => {
+        controller.enqueue(encoder.encode(createSseEvent(event, data)));
+      };
+
+      try {
+        for await (const chunk of stream) {
+          const delta = chunk.choices[0]?.delta?.content ?? "";
+          if (!delta) {
+            continue;
+          }
+
+          rawContent += delta;
+          const messageUpdate = messageExtractor.push(delta);
+
+          if (messageUpdate.delta) {
+            sendEvent("message.delta", {
+              delta: messageUpdate.delta,
+              snapshot: messageUpdate.snapshot
+            });
+          }
+        }
+
+        const result = parseJsonFromContent(rawContent, learningPlanAssistantResultSchema);
+        sendEvent("result", result);
+        controller.close();
+      } catch (error) {
+        sendEvent("error", {
+          message:
+            error instanceof Error ? error.message : "Learning plan assistant stream failed."
+        });
+        controller.close();
+      }
+    }
+  });
 }
 
 export async function evaluateAnswer(request: AnswerEvaluateRequest): Promise<AnswerEvaluation> {
